@@ -9,6 +9,9 @@ pub mod Floats
 pub mod Digest
 pub mod Merge
 pub mod Weights
+pub mod Estimates
+pub mod Fallback
+pub mod Means
 
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.tdigest.crate.proofs.Lists use replicate-snoc

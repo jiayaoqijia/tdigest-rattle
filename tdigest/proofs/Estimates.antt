@@ -1,0 +1,212 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- An estimate lies between the least and the greatest value, when the means of the centroids do: each step clamps
+-- or takes one of two values that lie there.
+from RattleGenerated.Prelude use ThisTarget
+mod Estimates {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.tdigest.crate.needs {𝓁} as needs
+from Rattle.tdigest.crate.proofs.Lists use all-at, all-moves, all-snoc, map-step
+from Rattle.tdigest.specs use is_none
+from native.List use lengths, replicate
+from Rattle.tdigest.contracts use digest-Centroid-Value
+from Rattle.tdigest.specs use All, Answered, Between
+from Rattle.tdigest.specs.Lemmas.Bounds use between-high, between-low, between-of-ends
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from RattleIeee.Float use Float
+from RattleFloats.Value use IsFinite
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, true, ℕ, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev M : Float → Float → digest-Centroid-Value → Type 0
+M lo hi c = Between lo hi c.mean
+
+-- A centroid of a digest with some centroid, whose mean lies between `lo` and `hi`.
+pub some-mean : (lo hi : Float) (cs : List digest-Centroid-Value) → 0 < length cs → All cs (M lo hi)
+    → (c : digest-Centroid-Value) × Between lo hi c.mean
+some-mean lo hi cs nonempty means =
+    let first = has_some cs 0 nonempty in
+    (first.0, all-at (M lo hi) cs 0 first.0 means first.1)
+
+pub query-impl-TDigest-inner_boundary-returns : needs.query-impl-TDigest-inner_boundary-returns-goal
+query-impl-TDigest-inner_boundary-returns known lo hi means =
+    let same_left = known.deref-left.ensures.value in
+    let same_right = known.deref-right.ensures.value in
+    let left = all-at (M lo hi) _ _ _ (subst (λ l. All l (M lo hi)) (sym same_left) means) known.element-value.is in
+    let right = all-at (M lo hi) _ _ _ (subst (λ l. All l (M lo hi)) (sym same_right) means) known.element-value-2.is in
+    between-of-ends lo hi _ _ _ left right known.clamp_to.ensures.value
+
+pub query-impl-TDigest-interpolate_quantile-returns : needs.query-impl-TDigest-interpolate_quantile-returns-goal
+query-impl-TDigest-interpolate_quantile-returns known lo hi lower upper =
+    between-of-ends lo hi _ _ _ lower upper known.interpolate_quantile.ensures.value
+
+pub query-impl-TDigest-boundaries_of-returns : needs.query-impl-TDigest-boundaries_of-returns-goal
+query-impl-TDigest-boundaries_of-returns known lo hi hmin hmax means =
+    let some = some-mean lo hi _ (omega (known.requires)) means in
+    let lower : Between lo hi known.if-pos-eq0.lower =
+      elim known.if-pos-eq0.branch [
+      | inl way ↦
+          subst (Between lo hi) (sym (way.lower-is ∙ way.least-lower.ensures.value lo hmin)) (between-low lo hi _ some.1)
+      | inr way ↦
+          elim way.if-needs_slopes.branch [
+          | inl w ↦ subst (Between lo hi) (sym (way.lower-is ∙ w.lower-is)) (w.inner_boundary-lower.ensures.value lo hi means)
+          | inr w ↦
+              subst (Between lo hi) (sym (way.lower-is ∙ w.lower-is))
+                (w.inner_boundary-lower-else-needs_slopes.ensures.value lo hi means)
+          ]
+      ] in
+    let upper : Between lo hi known.if-pos-len.upper =
+      elim known.if-pos-len.branch [
+      | inl way ↦
+          subst (Between lo hi) (sym (way.upper-is ∙ way.greatest-upper.ensures.value hi hmax))
+            (between-high lo hi _ some.1)
+      | inr way ↦
+          elim way.if-needs_slopes-else-pos-len.branch [
+          | inl w ↦ subst (Between lo hi) (sym (way.upper-is ∙ w.upper-is)) (w.inner_boundary-upper.ensures.value lo hi means)
+          | inr w ↦
+              subst (Between lo hi) (sym (way.upper-is ∙ w.upper-is))
+                (w.inner_boundary-upper-else-needs_slopes.ensures.value lo hi means)
+          ]
+      ] in
+    (lower, upper)
+
+-- A digest with centroids: its least value lies between `lo` and `hi`, and so does its greatest.
+pub ends-between : (lo hi m : Float) (cs : List digest-Centroid-Value) (is_empty : Bool) → is_empty ≡ eqb (length cs) 0
+    → is_empty ≡ false → All cs (M lo hi) → (Between lo hi lo) × (Between lo hi hi)
+ends-between lo hi m cs is_empty e f means =
+    let some = some-mean lo hi cs (grind (e, f)) means in
+    (between-low lo hi _ some.1, between-high lo hi _ some.1)
+
+pub query-impl-TDigest-quantile_flushed-returns-then-q-le0-clause-bounded :
+    needs.query-impl-TDigest-quantile_flushed-returns-then-q-le0-clause-bounded-goal
+query-impl-TDigest-quantile_flushed-returns-then-q-le0-clause-bounded known lo hi hmin hmax means v hv =
+    let same : v ≡ lo = cc (hv, hmin) in
+    subst (Between lo hi) (sym same)
+      (ends-between lo hi lo _ _ known.is_empty.ensures.value known.if-is_empty.is means).0
+
+pub query-impl-TDigest-quantile_flushed-returns-then-q-ge-clause-bounded :
+    needs.query-impl-TDigest-quantile_flushed-returns-then-q-ge-clause-bounded-goal
+query-impl-TDigest-quantile_flushed-returns-then-q-ge-clause-bounded known lo hi hmin hmax means v hv =
+    let same : v ≡ hi = cc (hv, hmax) in
+    subst (Between lo hi) (sym same)
+      (ends-between lo hi lo _ _ known.is_empty.ensures.value known.if-is_empty.is means).1
+
+pub digest-sort_centroids-returns-clause-means : needs.digest-sort_centroids-returns-clause-means-goal
+digest-sort_centroids-returns-clause-means known lo hi all =
+    let moves = known.sort_unstable_by_key.ensures.moves in
+    let start : All known.deref_mut.result.old (M lo hi) =
+      subst (λ l. All l (M lo hi)) (sym known.deref_mut.ensures.before) all in
+    subst (λ l. All l (M lo hi)) known.deref_mut.ensures.after (all-moves (M lo hi) moves start)
+
+-- ---- Many quantiles at once
+
+pub query-impl-TDigest-quantiles_flushed-loop-t-then-len-lt16-preserved :
+    needs.query-impl-TDigest-quantiles_flushed-loop-t-then-len-lt16-preserved-goal
+query-impl-TDigest-quantiles_flushed-loop-t-then-len-lt16-preserved known =
+    let inv = known.loop-t-then-len-lt16.invariant in
+    let e = known.push-then-len-lt16.ensures.value in
+    let none : is_none known.quantile_flushed.result
+        ≡ eqb (length known.args.self.now.centroids + length known.args.self.now.buffer) 0 =
+      let zero : length known.args.self.now.buffer ≡ 0 = ap length known.requires in
+      known.quantile_flushed.ensures.none ∙ ap (λ n. eqb n 0) (omega (zero)) in
+    (grind_qf,
+      grind (e, known.t.is, inv.1, lengths),
+      map-step is_none _ _ _ _ _ e inv.2 none
+        ∙ ap (λ n. replicate n (eqb (length known.args.self.now.centroids + length known.args.self.now.buffer) 0))
+          (sym known.t.is),
+      λ lo hi hmin hmax means.
+        subst (λ l. All l (Answered lo hi)) (sym e)
+          (all-snoc (Answered lo hi) _ _ (inv.3 lo hi hmin hmax means)
+            (known.quantile_flushed.ensures.bounded lo hi hmin hmax means)))
+
+pub query-impl-TDigest-quantiles_flushed-loop-i-init : needs.query-impl-TDigest-quantiles_flushed-loop-i-init-goal
+query-impl-TDigest-quantiles_flushed-loop-i-init known =
+    let e = known.push-6.ensures.value in
+    let none : known.with_capacity-boundaries.result ≡ [] = known.with_capacity-boundaries.ensures.value in
+    (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind (e, none, lengths),
+      λ lo hi hmin hmax means.
+        let ends = ends-between lo hi lo _ _ known.is_empty.ensures.value known.if-is_empty.is means in
+        subst (λ l. All l (Between lo hi)) (sym e)
+          (all-snoc (Between lo hi) _ _ (subst (λ l. All l (Between lo hi)) (sym none) tt)
+            (subst (Between lo hi) (sym (known.least.ensures.value lo hmin)) ends.0)))
+
+pub query-impl-TDigest-quantiles_flushed-loop-i-preserved :
+    needs.query-impl-TDigest-quantiles_flushed-loop-i-preserved-goal
+query-impl-TDigest-quantiles_flushed-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let e = known.push-7.ensures.value in
+    (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind (e, inv.5, known.i.is, lengths),
+      λ lo hi hmin hmax means.
+        subst (λ l. All l (Between lo hi)) (sym e)
+          (all-snoc (Between lo hi) _ _ (inv.6 lo hi hmin hmax means) (known.inner_boundary.ensures.value lo hi means)))
+
+pub query-impl-TDigest-quantiles_flushed-loop-t-2-init : needs.query-impl-TDigest-quantiles_flushed-loop-t-2-init-goal
+unfolding replicate
+query-impl-TDigest-quantiles_flushed-loop-t-2-init known =
+    let e = known.push-8.ensures.value in
+    let none : known.with_capacity-out.result ≡ [] = known.with_capacity-out.ensures.value in
+    (grind_qf, ap length none, rw none refl, grind_qf, grind_qf, grind_qf, grind (e, known.loop-i.invariant.5, known.loop-i-test.is, lengths),
+      λ lo hi hmin hmax means.
+        let ends = ends-between lo hi lo _ _ known.is_empty.ensures.value known.if-is_empty.is means in
+        (subst (λ l. All l (Between lo hi)) (sym e)
+            (all-snoc (Between lo hi) _ _ (known.loop-i.invariant.6 lo hi hmin hmax means)
+              (subst (Between lo hi) (sym (known.greatest.ensures.value hi hmax)) ends.1)),
+          subst (λ l. All l (Answered lo hi)) (sym none) tt))
+
+-- An answer that is the least or the greatest value, of a digest with a centroid.
+pub answered-end : (lo hi m : Float) (o : Option Float) → o ≡ Some m → Between lo hi m → Answered lo hi o
+answered-end lo hi m o e h v hv =
+    let same : v ≡ m = cc (hv, e) in
+    subst (Between lo hi) (sym same) h
+
+pub query-impl-TDigest-quantiles_flushed-loop-t-2-preserved :
+    needs.query-impl-TDigest-quantiles_flushed-loop-t-2-preserved-goal
+query-impl-TDigest-quantiles_flushed-loop-t-2-preserved known =
+    let inv = known.loop-t-2.invariant in
+    let self = known.args.self.now in
+    let extrema = known.ranges.self-invariant.extrema in
+    let E : Bool = eqb (length self.centroids + length self.buffer) 0 in
+    let ends = λ (lo hi : Float) (means : All self.centroids (λ c. Between lo hi c.mean)).
+      ends-between lo hi lo _ _ known.is_empty.ensures.value known.if-is_empty.is means in
+    let step : (x : Option Float) × (known.if-q-le0.out ≡ known.loop-t-2.out ++ [ x ]) × (is_none x ≡ E)
+        × ((lo hi : Float) → self.min ≡ Some lo → self.max ≡ Some hi → All self.centroids (λ c. Between lo hi c.mean)
+          → Answered lo hi x) =
+      elim known.if-q-le0.branch [
+      | inl way ↦
+          (self.min, way.out-is ∙ way.push-then-q-le0.ensures.value, extrema.0,
+            λ lo hi hmin hmax means. answered-end lo hi lo _ hmin (ends lo hi means).0)
+      | inr way ↦
+          elim way.if-q-ge.branch [
+          | inl w ↦
+              (self.max, way.out-is ∙ w.out-is ∙ w.push-then-q-ge.ensures.value, extrema.1,
+                λ lo hi hmin hmax means. answered-end lo hi hi _ hmax (ends lo hi means).1)
+          | inr w ↦
+              (Some w.interpolate_quantile.result, way.out-is ∙ w.out-is ∙ w.push-else-q-ge.ensures.value,
+                grind (inv.3, inv.4),
+                λ lo hi hmin hmax means v hv.
+                  let all = (inv.7 lo hi hmin hmax means).0 in
+                  let lower = all-at (Between lo hi) _ _ _
+                    (subst (λ l. All l (Between lo hi)) (sym w.deref-else-q-ge-3.ensures.value) all) w.element-value-2.is in
+                  let upper = all-at (Between lo hi) _ _ _
+                    (subst (λ l. All l (Between lo hi)) (sym w.deref-else-q-ge-4.ensures.value) all) w.element-value-3.is in
+                  let same : v ≡ w.interpolate_quantile.result = cc (hv) in
+                  subst (Between lo hi) (sym same) (w.interpolate_quantile.ensures.value lo hi lower upper))
+          ]
+      ] in
+    (omega (known.t.is, known.loop-t-2-test.is, known.len-3.ensures.value, inv.0),
+      grind (step.1, inv.1, known.t.is, lengths),
+      map-step is_none _ _ _ _ _ step.1 inv.2 step.2 ∙ ap (λ n. replicate n E) (sym known.t.is),
+      inv.3, inv.4, inv.5, inv.6,
+      λ lo hi hmin hmax means.
+        let old = inv.7 lo hi hmin hmax means in
+        (old.0,
+          subst (λ l. All l (Answered lo hi)) (sym step.1)
+            (all-snoc (Answered lo hi) _ _ old.1 (step.3 lo hi hmin hmax means))))
+
+pub digest-sort_centroids-returns-clause-inside : needs.digest-sort_centroids-returns-clause-inside-goal
+digest-sort_centroids-returns-clause-inside known lo hi all =
+    let P = λ (c : digest-Centroid-Value). IsFinite c.mean × Between lo hi c.mean in
+    let moves = known.sort_unstable_by_key.ensures.moves in
+    let start : All known.deref_mut.result.old P = subst (λ l. All l P) (sym known.deref_mut.ensures.before) all in
+    subst (λ l. All l P) known.deref_mut.ensures.after (all-moves P moves start)

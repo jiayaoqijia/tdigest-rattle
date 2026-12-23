@@ -12,6 +12,7 @@ ghost { from RattleIeee.Compare use eq, lt };
 ghost { from RattleIeee.Float use Float };
 ghost { from native.List use get_elem? };
 ghost { from std.List use map };
+ghost { from RattleFloats.Value use IsFinite };
 
 use crate::compress;
 use crate::floats;
@@ -56,6 +57,11 @@ impl Centroid {
     /// Absorbs `weight` samples of mean `mean`.
     pub(crate) fn merge(&mut self, mean: f64, weight: f64)
         ensures { specs.heavy self.old.weight → specs.heavy weight → specs.heavy self.new.weight }
+        ensures means {
+            (lo hi : Float) → IsFinite lo → IsFinite hi → IsFinite self.old.mean → IsFinite mean → IsFinite weight
+                → specs.heavy self.old.weight → specs.heavy weight → specs.Between lo hi self.old.mean
+                → specs.Between lo hi mean → IsFinite self.new.mean × specs.Between lo hi self.new.mean
+        }
     {
         let (new_mean, new_weight) = floats::merge(self.mean, self.weight, mean, weight);
         self.mean = new_mean;
@@ -107,6 +113,13 @@ pub(crate) fn sort_values(values: &mut Vec<f64>)
 pub(crate) fn sort_centroids(centroids: &mut Vec<Centroid>)
     ensures { length centroids.new ≡ length centroids.old }
     ensures weighed { specs.All centroids.old (λ c. specs.heavy c.weight) → specs.All centroids.new (λ c. specs.heavy c.weight) }
+    ensures means {
+        (lo hi : Float) → specs.All centroids.old (λ c. specs.Between lo hi c.mean)
+            → specs.All centroids.new (λ c. specs.Between lo hi c.mean)
+    }
+    ensures inside {
+        (lo hi : Float) → specs.All centroids.old (λ c. IsFinite c.mean × specs.Between lo hi c.mean) → specs.All centroids.new (λ c. IsFinite c.mean × specs.Between lo hi c.mean)
+    }
 {
     centroids.sort_unstable_by_key(|c: &Centroid| (floats::order_key(c.mean), floats::order_key(c.weight)));
 }
@@ -175,6 +188,10 @@ impl TDigest {
         requires weighed { specs.All centroids (λ c. specs.heavy c.weight) }
         ensures min { result.min ≡ min }
         ensures max { result.max ≡ max }
+        ensures means {
+            (lo hi : Float) → specs.All centroids (λ c. specs.Between lo hi c.mean) → length centroids ≤ max_size
+                → (result.buffer ≡ []) × specs.All result.centroids (λ c. specs.Between lo hi c.mean)
+        }
     {
         sort_centroids(&mut centroids);
         let n = centroids.len();

@@ -1,0 +1,62 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The order of floats as `<=` gives it: what lies between two floats, for the bound of `estimate_quantile`.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from RattleIeee.Compare use le
+from RattleIeee.Float use Float, down, fin, inf, is_nan, nan
+from RattleSep.Proofs.Ieee.Chain use le_in, le_out
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleTriples.Tests use T
+from native.Nat use le_of_mul-le-mul_right, mul-le-mul_right
+from std.Bool use Bool, false, false≢true, true
+from std.Path use refl, subst, sym, ◌≡◌
+
+of_true : (b : Bool) → b ≡ true → T b
+of_true b h = subst T (sym h) tt
+
+to_true : (b : Bool) → T b → b ≡ true
+to_true true _ = refl
+to_true false t = absurd t
+
+-- Every float but a NaN is at most itself.
+pub le-refl : (x : Float) → is_nan x ≡ false → le x x ≡ true
+le-refl (nan _ _ _) h = absurd (false≢true (sym h))
+le-refl (inf _) h = grind_qf
+le-refl (fin _ _ _) h = grind_qf
+
+-- No NaN is at most a float, or has one below it.
+pub le-left : (x y : Float) → le x y ≡ true → is_nan x ≡ false
+le-left _ _ h = grind_qf
+
+pub le-right : (x y : Float) → le x y ≡ true → is_nan y ≡ false
+le-right _ _ h = grind_qf
+
+-- `x` lies between `lo` and `hi`, both included: `specs.Between`, written out.
+abbrev B : Float → Float → Float → Type 0
+B lo hi x = (le lo x ≡ true) × (le x hi ≡ true)
+
+-- `<=` of floats chains.
+pub le-trans : (x y z : Float) → le x y ≡ true → le y z ≡ true → le x z ≡ true
+le-trans (fin s m e) (fin t n d) (fin u k c) first second =
+    let scaled_first = mul-le-mul_right (down c) (le_out s m e t n d (of_true _ first)) in
+    let scaled_second = mul-le-mul_right (down e) (le_out t n d u k c (of_true _ second)) in
+    to_true _ (le_in s m e u k c (le_of_mul-le-mul_right (omega only (scaled_first, scaled_second)) (down_pos d)))
+le-trans _ _ _ first second = grind_qf
+
+-- A float at either end of an interval, or between them, lies in any interval that holds both ends.
+pub between-of-ends : (lo hi a b r : Float) → B lo hi a → B lo hi b
+    → (r ≡ a) ⊎ ((r ≡ b) ⊎ B a b r) → B lo hi r
+between-of-ends lo hi a b r ha hb (inl e) = subst (B lo hi) (sym e) ha
+between-of-ends lo hi a b r ha hb (inr (inl e)) = subst (B lo hi) (sym e) hb
+between-of-ends lo hi a b r ha hb (inr (inr m)) = (le-trans lo a r ha.0 m.0, le-trans r b hi m.1 hb.1)
+
+-- The ends of an interval that holds a float lie in it.
+pub between-low : (lo hi x : Float) → B lo hi x → B lo hi lo
+between-low lo hi x h = (le-refl lo (le-left lo x h.0), le-trans lo x hi h.0 h.1)
+
+pub between-high : (lo hi x : Float) → B lo hi x → B lo hi hi
+between-high lo hi x h = (le-trans lo x hi h.0 h.1, le-refl hi (le-right x hi h.1))

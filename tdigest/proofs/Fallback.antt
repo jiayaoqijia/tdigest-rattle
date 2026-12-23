@@ -1,0 +1,288 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The fallback of a centroid merge, `a + (b - a) * f` rounded at each step, stays at most `b` when 0 ≤ a < b and
+-- the fraction f is below 1. (With f = 1 it can pass b by one unit; the merge never takes the fallback then.)
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from RattleFloats.Ieee use binary64, prec
+from RattleFloats.Proofs.Exact use Multiple, zero_or_step
+from RattleFloats.Proofs.Held use
+    Held, Held-of_Multiple, InBinade, Multiple-nat, Multiple-sub, Multiple-zero_step, Multiple_above, abs_cases,
+    Held-neg, binade, fl_nearest, full, full_is, half
+from RattleFloats.Proofs.Rounding use fl-fl, fl-neg, fl_mono, fl_nonneg, step-suc, step_pos
+from RattleFloats.Solve.Rat use alike, atom, follows, lin, ring, ◌&◌, ◌✕◌
+from RattleFloats.Proofs.FloatOps use InRange
+from RattleFloats.Proofs.RoundRat use fl-nat
+from RattleFloats.Value use fl, largest, step
+from native.Nat use suc-ne-zero
+from reals.Rational.Rat use abs, nat, neg, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌//◌, ◌<◌, ◌≤◌
+from reals.Rational.RatLaws use ℚ_algebra, ≤_dec
+from reals.Solver.Order use abs_of_nonneg, ≤-abs
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- A float below 1 is at most 1 - 2^-53.
+pub below_one : (f : ℚ) → Held binary64 f → 𝟘 ≤ f → f < 𝟙 → 𝟙 ≤ nat (2 ^ 53) * (𝟙 - f)
+below_one f H f0 f1 = elim (≤_dec (1 // 2) f) [
+  | inl big ↦
+      let e : nat (2 ^ 53) * step binary64 1021 ≡ 𝟙 = ring (reify atom) unfold alike in tt in
+      let h : half binary64 * step binary64 1021 ≡ 1 // 2 = ring (reify atom) unfold alike in tt in
+      let mf : Multiple binary64 1021 f =
+        Multiple_above binary64 1021 f H (lin (h & big & abs_of_nonneg ℚ_algebra f f0) (reify atom) unfold follows in tt) in
+      let m1 : Multiple binary64 1021 𝟙 = subst (Multiple binary64 1021) e (Multiple-nat binary64 1021 (2 ^ 53)) in
+      elim (zero_or_step binary64 1021 (𝟙 - f) (Multiple-sub binary64 1021 𝟙 f m1 mf)) [
+        | inl z ↦ lin (z & f1) (reify atom) unfold follows in tt
+        | inr st ↦
+            let a : abs (𝟙 - f) ≡ 𝟙 - f = abs_of_nonneg ℚ_algebra _ (lin f1 (reify atom) unfold follows in tt) in
+            lin (st & a & e) (reify atom) unfold follows in tt
+      ]
+  | inr small ↦ lin small (reify atom) unfold follows in tt
+]
+
+-- A multiple of d's steps with f below 1, rounded, falls below d, once d is a normal value.
+below_d :
+    (d f : ℚ) (k : ℕ) → Held binary64 d → InBinade binary64 k d → full binary64 * step binary64 0 ≤ d
+    → Held binary64 f → 𝟘 ≤ f → f < 𝟙 → fl binary64 (d * f) < d
+below_d d f zero D (short, _) large H f0 f1 =
+    let s0 = step_pos binary64 0 in
+    let a : abs d ≡ d = abs_of_nonneg ℚ_algebra d (lin (large & s0) (reify atom) unfold follows in tt) in
+    lin (short & a & large) (reify atom) unfold follows in tt
+below_d d f (suc j) D (short, side) large H f0 f1 = elim side [
+  | inl e ↦ absurd (suc-ne-zero j e)
+  | inr hk ↦
+      let s = step binary64 j in
+      let sp : 𝟘 < s = step_pos binary64 j in
+      let two : step binary64 (suc j) ≡ nat 2 * s = step-suc binary64 j in
+      let full2 : full binary64 ≡ nat 2 * half binary64 = full_is binary64 in
+      let s0 = step_pos binary64 0 in
+      let d0 : 𝟘 ≤ d = lin (large & s0) (reify atom) unfold follows in tt in
+      let a : abs d ≡ d = abs_of_nonneg ℚ_algebra d d0 in
+      let one = below_one f H f0 f1 in
+      -- 2^53 d (1 - f) ≥ d
+      let big : d ≤ nat (2 ^ 53) * (d - d * f) = lin (d0 ✕ one) (reify atom) unfold follows in tt in
+      let g = fl binary64 (d * f) in
+      elim (≤_dec d g) [
+        | inr lt ↦ lt
+        | inl ge ↦
+            let up : g - d * f ≤ abs (g - d * f) = ≤-abs ℚ_algebra _ in
+            elim (≤_dec d (half binary64 * step binary64 (suc j))) [
+              | inl low ↦
+                  -- d is a power of two: the float below it is d - s
+                  let md : Multiple binary64 j d =
+                    Multiple_above binary64 j d D (lin (hk & a & two & sp) (reify atom) unfold follows in tt) in
+                  let h = d - nat 1 * s in
+                  let mh : Multiple binary64 j h = Multiple-sub binary64 j d (nat 1 * s) md (Multiple-nat binary64 j 1) in
+                  let ah : abs h ≡ h = abs_of_nonneg ℚ_algebra h (lin (hk & a & two & sp) (reify atom) unfold follows in tt) in
+                  let Hh : Held binary64 h =
+                    Held-of_Multiple binary64 j h mh (lin (ah & low & two & full2 & sp) (reify atom) unfold follows in tt) in
+                  let near = fl_nearest binary64 (d * f) h Hh in
+                  let gap : s ≤ d - d * f = lin (big & hk & a & two) (reify atom) unfold follows in tt in
+                  let ahy : abs (h - d * f) ≡ h - d * f = abs_of_nonneg ℚ_algebra _ (lin gap (reify atom) unfold follows in tt) in
+                  lin (near & up & ahy & ge & gap & sp) (reify atom) unfold follows in tt
+              | inr high ↦
+                  let k = suc j in
+                  let mk : Multiple binary64 k d = Multiple_above binary64 k d D hk in
+                  let mhalf : Multiple binary64 k (nat (2 ^ N.◌-◌ (prec binary64) 1) * step binary64 k) = Multiple-nat binary64 k _ in
+                  let over = zero_or_step binary64 k _ (Multiple-sub binary64 k d _ mk mhalf) in
+                  let more : half binary64 * step binary64 k + step binary64 k ≤ d = elim over [
+                    | inl z ↦ lin (z & high) (reify atom) unfold follows in tt
+                    | inr st ↦
+                        let ap0 : abs (d - nat (2 ^ N.◌-◌ (prec binary64) 1) * step binary64 k)
+                            ≡ d - nat (2 ^ N.◌-◌ (prec binary64) 1) * step binary64 k =
+                          abs_of_nonneg ℚ_algebra _ (lin high (reify atom) unfold follows in tt) in
+                        lin (st & ap0) (reify atom) unfold follows in tt
+                  ] in
+                  let h = d - nat 1 * step binary64 k in
+                  let mh : Multiple binary64 k h = Multiple-sub binary64 k d _ mk (Multiple-nat binary64 k 1) in
+                  let ah : abs h ≡ h = abs_of_nonneg ℚ_algebra h (lin (more & hk & two & sp) (reify atom) unfold follows in tt) in
+                  let Hh : Held binary64 h =
+                    Held-of_Multiple binary64 k h mh (lin (ah & short & a & two & sp) (reify atom) unfold follows in tt) in
+                  let near = fl_nearest binary64 (d * f) h Hh in
+                  let gap : s < d - d * f = lin (big & more & two & sp) (reify atom) unfold follows in tt in
+                  elim (abs_cases (h - d * f)) [
+                    | inl (_, e) ↦ lin (near & up & e & ge & gap & two & sp) (reify atom) unfold follows in tt
+                    | inr (_, e) ↦ lin (near & up & e & ge & gap & two & sp) (reify atom) unfold follows in tt
+                  ]
+            ]
+      ]
+]
+
+-- The step of the fallback: with a ≤ b and 0 ≤ f < 1, all three held by floats, (b - a) * f rounded twice lies
+-- between 0 and b - a.
+pub fallback_up :
+    (a b f : ℚ) → Held binary64 a → Held binary64 b → Held binary64 f → a ≤ b → 𝟘 ≤ f → f < 𝟙
+    → (𝟘 ≤ fl binary64 (fl binary64 (b - a) * f)) × (fl binary64 (fl binary64 (b - a) * f) ≤ b - a)
+fallback_up a b f A B H ab f0 f1 =
+    let d = fl binary64 (b - a) in
+    let y = d * f in
+    let g = fl binary64 y in
+    let d0 : 𝟘 ≤ d = fl_nonneg binary64 _ (lin ab (reify atom) unfold follows in tt) in
+    let Dh : Held binary64 d = fl-fl binary64 (b - a) in
+    let gd : g ≤ d = subst (λ z. g ≤ z) Dh (fl_mono binary64 _ _ (lin (d0 ✕ f1) (reify atom) unfold follows in tt)) in
+    let g0 : 𝟘 ≤ g = fl_nonneg binary64 _ (lin (d0 ✕ f0) (reify atom) unfold follows in tt) in
+    let Gh : Held binary64 g = fl-fl binary64 y in
+    let strict : (b - a < d) → g < d = λ up. elim (≤_dec (full binary64 * step binary64 0) d) [
+      | inl large ↦ let (k, bin) = binade binary64 d in below_d d f k Dh bin large H f0 f1
+      | inr small ↦
+          let m = Multiple-sub binary64 0 b a (Multiple-zero_step binary64 b B) (Multiple-zero_step binary64 a A) in
+          let ab0 : abs (b - a) ≡ b - a = abs_of_nonneg ℚ_algebra _ (lin ab (reify atom) unfold follows in tt) in
+          let ex : Held binary64 (b - a) =
+            Held-of_Multiple binary64 0 (b - a) m (lin (ab0 & up & small) (reify atom) unfold follows in tt) in
+          lin (ex & up) (reify atom) unfold follows in tt
+    ] in
+    let C : g ≤ b - a = elim (≤_dec d (b - a)) [
+      | inl le ↦ lin (gd & le) (reify atom) unfold follows in tt
+      | inr up ↦
+          let lt = strict up in
+          let near = fl_nearest binary64 (b - a) g Gh in
+          elim (≤_dec g (b - a)) [
+            | inl ok ↦ ok
+            | inr over ↦
+                let e1 : abs (d - (b - a)) ≡ d - (b - a) = abs_of_nonneg ℚ_algebra _ (lin up (reify atom) unfold follows in tt) in
+                let e2 : abs (g - (b - a)) ≡ g - (b - a) = abs_of_nonneg ℚ_algebra _ (lin over (reify atom) unfold follows in tt) in
+                lin (near & e1 & e2 & lt) (reify atom) unfold follows in tt
+          ]
+    ] in
+    (g0, C)
+
+-- The same step when b ≤ a: it lies between b - a and 0.
+pub fallback_down :
+    (a b f : ℚ) → Held binary64 a → Held binary64 b → Held binary64 f → b ≤ a → 𝟘 ≤ f → f < 𝟙
+    → (b - a ≤ fl binary64 (fl binary64 (b - a) * f)) × (fl binary64 (fl binary64 (b - a) * f) ≤ 𝟘)
+fallback_down a b f A B H ba f0 f1 =
+    let up = fallback_up b a f B A H ba f0 f1 in
+    let e1 : fl binary64 (b - a) ≡ neg (fl binary64 (a - b)) =
+      ap (fl binary64) {x = b - a} {y = neg (a - b)} (ring (reify atom) unfold alike in tt) ∙ fl-neg binary64 (a - b) in
+    let e2 : fl binary64 (fl binary64 (b - a) * f) ≡ neg (fl binary64 (fl binary64 (a - b) * f)) =
+      ap (λ z. fl binary64 (z * f)) e1
+        ∙ ap (fl binary64) {x = neg (fl binary64 (a - b)) * f} {y = neg (fl binary64 (a - b) * f)} (ring (reify atom) unfold alike in tt)
+        ∙ fl-neg binary64 _ in
+    (lin (e2 & up.1) (reify atom) unfold follows in tt, lin (e2 & up.0) (reify atom) unfold follows in tt)
+
+-- The fallback: with 0 ≤ a < b and 0 ≤ f < 1, all three held by floats, a + (b - a) * f rounds to at most b.
+pub fallback_below :
+    (a b f : ℚ) → Held binary64 a → Held binary64 b → Held binary64 f → a ≤ b → 𝟘 ≤ f → f < 𝟙
+    → fl binary64 (a + fl binary64 (fl binary64 (b - a) * f)) ≤ b
+fallback_below a b f A B H ab f0 f1 =
+    let C = (fallback_up a b f A B H ab f0 f1).1 in
+    subst (λ z. fl binary64 (a + fl binary64 (fl binary64 (b - a) * f)) ≤ z) B
+      (fl_mono binary64 _ _ (lin C (reify atom) unfold follows in tt))
+
+-- ---- The branches of the crate's `interpolate`, in rationals
+
+abbrev Btw : ℚ → ℚ → ℚ → Type 0
+Btw lo hi x = (lo ≤ x) × (x ≤ hi)
+
+abbrev L : ℚ
+L = largest binary64
+
+-- A rational at most `x` rounds to at most `x` when `x` is held, and at least it likewise.
+fl_below : (q x : ℚ) → Held binary64 x → q ≤ x → fl binary64 q ≤ x
+fl_below q x X h = subst (λ z. fl binary64 q ≤ z) X (fl_mono binary64 _ _ h)
+
+fl_above : (q x : ℚ) → Held binary64 x → x ≤ q → x ≤ fl binary64 q
+fl_above q x X h = subst (λ z. z ≤ fl binary64 q) X (fl_mono binary64 _ _ h)
+
+fl_nonpos : (q : ℚ) → q ≤ 𝟘 → fl binary64 q ≤ 𝟘
+fl_nonpos q h =
+    let e = fl-neg binary64 q in
+    let n = fl_nonneg binary64 (neg q) (lin h (reify atom) unfold follows in tt) in
+    lin (e & n) (reify atom) unfold follows in tt
+
+-- Same signs: `a + (b - a) * f`.
+pub same_sign_q :
+    (A B Fr : ℚ) → Held binary64 A → Held binary64 B → Held binary64 Fr → 𝟘 ≤ Fr → Fr < 𝟙
+    → InRange binary64 A → InRange binary64 B → ((𝟘 ≤ A) × (𝟘 ≤ B)) ⊎ ((A ≤ 𝟘) × (B ≤ 𝟘))
+    → InRange binary64 (B - A) × InRange binary64 (fl binary64 (B - A) * Fr)
+      × InRange binary64 (A + fl binary64 (fl binary64 (B - A) * Fr))
+      × (Btw A B (fl binary64 (A + fl binary64 (fl binary64 (B - A) * Fr)))
+        ⊎ Btw B A (fl binary64 (A + fl binary64 (fl binary64 (B - A) * Fr))))
+same_sign_q A B Fr HA HB HF f0 f1 RA RB signs =
+    let d = fl binary64 (B - A) in
+    let g = fl binary64 (d * Fr) in
+    let r = fl binary64 (A + g) in
+    let nA : Held binary64 (neg A) = Held-neg binary64 A HA in
+    let f1' : Fr ≤ 𝟙 = lin f1 (reify atom) unfold follows in tt in
+    let dr : InRange binary64 (B - A) × Btw (neg L) L d = elim signs [
+      | inl (a0, b0) ↦
+          let lo = fl_above (B - A) (neg A) nA (lin b0 (reify atom) unfold follows in tt) in
+          let hi = fl_below (B - A) B HB (lin a0 (reify atom) unfold follows in tt) in
+          ((lin (RA & RB & a0 & b0) (reify atom) unfold follows in tt, lin (RA & RB & a0 & b0) (reify atom) unfold follows in tt),
+            (lin (lo & RA) (reify atom) unfold follows in tt, lin (hi & RB) (reify atom) unfold follows in tt))
+      | inr (a0, b0) ↦
+          let lo = fl_above (B - A) B HB (lin a0 (reify atom) unfold follows in tt) in
+          let hi = fl_below (B - A) (neg A) nA (lin b0 (reify atom) unfold follows in tt) in
+          ((lin (RA & RB & a0 & b0) (reify atom) unfold follows in tt, lin (RA & RB & a0 & b0) (reify atom) unfold follows in tt),
+            (lin (lo & RB) (reify atom) unfold follows in tt, lin (hi & RA) (reify atom) unfold follows in tt))
+    ] in
+    let pr : InRange binary64 (d * Fr) = elim (≤_dec 𝟘 d) [
+      | inl d0 ↦ (lin (d0 ✕ f0 & dr.1) (reify atom) unfold follows in tt, lin (d0 ✕ f1' & dr.1) (reify atom) unfold follows in tt)
+      | inr dn ↦
+          let dn' : d ≤ 𝟘 = lin dn (reify atom) unfold follows in tt in
+          (lin (dn' ✕ f1' & dr.1) (reify atom) unfold follows in tt, lin (dn' ✕ f0 & dr.1) (reify atom) unfold follows in tt)
+    ] in
+    let ends : Btw A B r ⊎ Btw B A r = elim (≤_dec A B) [
+      | inl ab ↦
+          let up = fallback_up A B Fr HA HB HF ab f0 f1 in
+          inl (fl_above (A + g) A HA (lin up.0 (reify atom) unfold follows in tt),
+            fl_below (A + g) B HB (lin up.1 (reify atom) unfold follows in tt))
+      | inr ba ↦
+          let down = fallback_down A B Fr HA HB HF (lin ba (reify atom) unfold follows in tt) f0 f1 in
+          inr (fl_above (A + g) B HB (lin down.0 (reify atom) unfold follows in tt),
+            fl_below (A + g) A HA (lin down.1 (reify atom) unfold follows in tt))
+    ] in
+    let sr : InRange binary64 (A + g) = elim (≤_dec A B) [
+      | inl ab ↦
+          let up = fallback_up A B Fr HA HB HF ab f0 f1 in
+          (lin (up.0 & RA) (reify atom) unfold follows in tt, lin (up.1 & RB) (reify atom) unfold follows in tt)
+      | inr ba ↦
+          let down = fallback_down A B Fr HA HB HF (lin ba (reify atom) unfold follows in tt) f0 f1 in
+          (lin (down.0 & RB) (reify atom) unfold follows in tt, lin (down.1 & RA) (reify atom) unfold follows in tt)
+    ] in
+    (dr.0, pr, sr, ends)
+
+-- Opposite signs: `a * (1 - f) + b * f`.
+pub opposite_sign_q :
+    (A B Fr : ℚ) → Held binary64 A → Held binary64 B → 𝟘 ≤ Fr → Fr ≤ 𝟙
+    → InRange binary64 A → InRange binary64 B → ((A ≤ 𝟘) × (𝟘 ≤ B)) ⊎ ((𝟘 ≤ A) × (B ≤ 𝟘))
+    → InRange binary64 (𝟙 - Fr) × InRange binary64 (A * fl binary64 (𝟙 - Fr)) × InRange binary64 (B * Fr)
+      × InRange binary64 (fl binary64 (A * fl binary64 (𝟙 - Fr)) + fl binary64 (B * Fr))
+      × (Btw A B (fl binary64 (fl binary64 (A * fl binary64 (𝟙 - Fr)) + fl binary64 (B * Fr)))
+        ⊎ Btw B A (fl binary64 (fl binary64 (A * fl binary64 (𝟙 - Fr)) + fl binary64 (B * Fr))))
+opposite_sign_q A B Fr HA HB f0 f1 RA RB signs =
+    let one : Held binary64 𝟙 = fl-nat binary64 1 omega in
+    let c = fl binary64 (𝟙 - Fr) in
+    let c0 : 𝟘 ≤ c = fl_nonneg binary64 _ (lin f1 (reify atom) unfold follows in tt) in
+    let c1 : c ≤ 𝟙 = fl_below (𝟙 - Fr) 𝟙 one (lin f0 (reify atom) unfold follows in tt) in
+    let x = fl binary64 (A * c) in
+    let y = fl binary64 (B * Fr) in
+    let big : (lo hi : ℚ) → neg L ≤ lo → hi ≤ L → lo ≤ x + y → x + y ≤ hi → InRange binary64 (x + y) =
+      λ lo hi p q u v. (lin (p & u) (reify atom) unfold follows in tt, lin (q & v) (reify atom) unfold follows in tt) in
+    let ir : InRange binary64 (𝟙 - Fr) = (lin (f1 & RA) (reify atom) unfold follows in tt, lin (f0 & RA) (reify atom) unfold follows in tt) in
+    elim signs [
+      | inl (a0, b0) ↦
+          let ac : (A ≤ A * c) × (A * c ≤ 𝟘) = (lin (a0 ✕ c1) (reify atom) unfold follows in tt, lin (a0 ✕ c0) (reify atom) unfold follows in tt) in
+          let bf : (𝟘 ≤ B * Fr) × (B * Fr ≤ B) = (lin (b0 ✕ f0) (reify atom) unfold follows in tt, lin (b0 ✕ f1) (reify atom) unfold follows in tt) in
+          let xl = fl_above (A * c) A HA ac.0 in
+          let xh = fl_nonpos (A * c) ac.1 in
+          let yl = fl_nonneg binary64 _ bf.0 in
+          let yh = fl_below (B * Fr) B HB bf.1 in
+          (ir, (lin (ac.0 & RA) (reify atom) unfold follows in tt, lin (ac.1 & RB & b0) (reify atom) unfold follows in tt),
+            (lin (bf.0 & RA & a0) (reify atom) unfold follows in tt, lin (bf.1 & RB) (reify atom) unfold follows in tt),
+            big A B RA.0 RB.1 (lin (xl & yl) (reify atom) unfold follows in tt) (lin (xh & yh) (reify atom) unfold follows in tt),
+            inl (fl_above (x + y) A HA (lin (xl & yl) (reify atom) unfold follows in tt),
+              fl_below (x + y) B HB (lin (xh & yh) (reify atom) unfold follows in tt)))
+      | inr (a0, b0) ↦
+          let ac : (𝟘 ≤ A * c) × (A * c ≤ A) = (lin (a0 ✕ c0) (reify atom) unfold follows in tt, lin (a0 ✕ c1) (reify atom) unfold follows in tt) in
+          let bf : (B ≤ B * Fr) × (B * Fr ≤ 𝟘) = (lin (b0 ✕ f1) (reify atom) unfold follows in tt, lin (b0 ✕ f0) (reify atom) unfold follows in tt) in
+          let xl = fl_nonneg binary64 _ ac.0 in
+          let xh = fl_below (A * c) A HA ac.1 in
+          let yl = fl_above (B * Fr) B HB bf.0 in
+          let yh = fl_nonpos (B * Fr) bf.1 in
+          (ir, (lin (ac.0 & RB & b0) (reify atom) unfold follows in tt, lin (ac.1 & RA) (reify atom) unfold follows in tt),
+            (lin (bf.0 & RB) (reify atom) unfold follows in tt, lin (bf.1 & RA & a0) (reify atom) unfold follows in tt),
+            big B A RB.0 RA.1 (lin (xl & yl) (reify atom) unfold follows in tt) (lin (xh & yh) (reify atom) unfold follows in tt),
+            inr (fl_above (x + y) B HB (lin (xh & yh & xl & yl) (reify atom) unfold follows in tt),
+              fl_below (x + y) A HA (lin (xh & yh & xl & yl) (reify atom) unfold follows in tt)))
+    ]

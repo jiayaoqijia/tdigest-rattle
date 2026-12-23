@@ -1,14 +1,15 @@
 // Copyright 2026 The tdigest-rattle Authors
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The quantiles of a stream of latencies, from a digest of 100 centroids, and a proof that a digest that holds a value
-//! answers every quantile.
+//! The quantiles of a stream of latencies, from a digest of 100 centroids, and proofs that a digest that holds a value
+//! answers every quantile, and that a digest of one centroid answers every quantile with that centroid's value.
 
 #![targets("x86_64-linux")]
 
-ghost { from Rattle.tdigest.specs use is_none };
+ghost { from Rattle.tdigest.specs use Between, is_none };
+ghost { from RattleIeee.Float use Float, is_nan };
 
-use tdigest::TDigest;
+use tdigest::{Centroid, TDigest};
 
 /// The median of a digest after one more value: never `None`, since the digest then holds a value.
 pub fn median_after(digest: &mut TDigest, value: f64) -> Option<f64>
@@ -16,6 +17,18 @@ pub fn median_after(digest: &mut TDigest, value: f64) -> Option<f64>
 {
     digest.push(value);
     digest.estimate_quantile(0.5)
+}
+
+/// Any quantile of a digest of one centroid of weight 1: it lies between the value and itself, so it is the value or,
+/// for a zero, the other zero.
+pub fn quantile_of_one(value: f64, q: f64) -> Option<f64>
+    requires { is_nan value ≡ false }
+    ensures { (v : Float) → result ≡ Some v → Between value value v }
+{
+    let mut centroids: Vec<Centroid> = Vec::new();
+    centroids.push(Centroid::new(value, 1.0));
+    let digest = TDigest::new(centroids, value, 1.0, Some(value), Some(value), 100);
+    digest.estimate_quantile(q)
 }
 
 #[unconfined]
@@ -45,5 +58,9 @@ fn main() {
     match median_after(&mut other, 42.0) {
         Some(v) => println!("the median of one value, 42: {}", v),
         None => println!("no median"),
+    }
+    match quantile_of_one(7.5, 0.3) {
+        Some(v) => println!("p30 of one value, 7.5: {}", v),
+        None => println!("no p30"),
     }
 }

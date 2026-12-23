@@ -4,5 +4,17 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.example.crate.needs use quantile_of_one-new-digest-requires-clause-counted-goal
+from Rattle.tdigest.specs.Lemmas.Bounds use le-refl
+from RattleGenerated.Prelude use [], ◌++◌, ◌≡◌, ◌∷◌
+from std.Path use ap, refl, ◌∙◌
 
-pub ruleset default_tactic = (auto)
+pub ruleset default_tactic = (auto, le-refl)
+
+-- The digest of one centroid holds a value: its count, 1.0, is above +0.
+pub quantile_of_one-new-digest-requires-clause-counted {𝓁} : quantile_of_one-new-digest-requires-clause-counted-goal {𝓁}
+unfolding RattleSep.Proofs.Ieee.Class.fits
+quantile_of_one-new-digest-requires-clause-counted known =
+    let one : known.borrow-push.new ≡ [ known.new.result ] =
+      known.push.ensures.value ∙ ap (λ l. l ++ [ known.new.result ]) known.new-centroids.ensures.value in
+    rw one (refl, tt)

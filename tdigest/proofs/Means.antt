@@ -1,0 +1,446 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- A merged mean lies between the two means it merges: the crate's `interpolate` and `Centroid::merge`, step by step,
+-- in IEEE floats, for finite means and a fraction from 0 to 1.
+from RattleGenerated.Prelude use ThisTarget
+mod Means {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.tdigest.crate.needs {𝓁} as needs
+from Rattle.tdigest.crate.proofs.Fallback use opposite_sign_q, same_sign_q
+from Rattle.tdigest.crate.proofs.Floats {𝓁} use add_canonical, le-infinity, lt-canonicalize, positive-add, positive-le
+from Rattle.tdigest.specs.Lemmas.Bounds use between-of-ends
+from RattleFloats.Proofs.Results use add_rounds
+from RattleFloats.Proofs.RoundRat use round_rat-val, round_rat_mono
+from RattleFloats.Rounds use round_rat
+from Rattle.tdigest.specs use All, Between, one, positive_zero
+from Rattle.tdigest.crate.proofs.Lists use all-at, all-snoc
+from Rattle.tdigest.contracts use digest-Centroid-Value
+from RattleFloats.Proofs.Bounds use finite_between
+from RattleFloats.Proofs.Compare use eq_iff, le_iff, lt_iff
+from RattleFloats.Proofs.ErrorFree use canonicalize_finite
+from RattleFloats.Proofs.FloatOps use InRange, add_val, mul_val, sub_val, div_val, val-zero as zero-val
+from RattleFloats.Proofs.Held use Held
+from RattleFloats.Proofs.Rounding use fl_mono, fl_nonneg
+from RattleFloats.Proofs.RoundRat use fl-nat
+from native.Rat use inv-pos, mul-inv_of_pos
+from reals.Rational.Rat use inv, ◌/◌
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from RattleFloats.Proofs.Patterns use Good_in_range
+from RattleFloats.Proofs.Exact use fl-val
+from RattleFloats.Solve.Rat use alike, atom, follows, lin, ring, ◌&◌, ◌✕◌
+from RattleFloats.Value use HasVal, IsFinite, fl, val
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, binary64, canonicalize, fin, inf, is_sign_negative, nan
+from RattleSep.Proofs.Floats use rounded_same
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleTriples.Tests use T
+from reals.Rational.Rat use neg, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌//◌, ◌<◌, ◌≤◌
+from reals.Rational.RatLaws use //_nonneg, ≤_dec
+from std.Bool use Bool, beq, false, false≢true, true, ◌||◌
+use Prim.Native.Nat as Nat
+from RattleIeee.Float use down, up
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+of_true : (b : Bool) → b ≡ true → T b
+of_true b h = subst T (sym h) tt
+
+to_true : (b : Bool) → T b → b ≡ true
+to_true true _ = refl
+to_true false h = absurd h
+
+abbrev Btw : ℚ → ℚ → ℚ → Type 0
+Btw lo hi x = (lo ≤ x) × (x ≤ hi)
+
+-- ---- Floats as rationals
+
+-- An operand that fits and is finite is read as itself.
+arg : (x : Float) → T (fits binary64 x) → IsFinite x → rounded binary64 x ≡ x
+arg x t h = rounded_same binary64 x t ∙ canonicalize_finite x h
+
+-- A result whose canonical form has a value has it too.
+res : (r y : Float) (q : ℚ) → canonicalize r ≡ y → HasVal y q → HasVal r q
+res (fin s m e) y q c h = subst (λ z. HasVal z q) (sym c) h
+res (nan _ _ _) y q c h = absurd (subst IsFinite (sym c) h.0)
+res (inf _) y q c h = absurd (subst IsFinite (sym c) h.0)
+
+held : (x : Float) → T (fits binary64 x) → IsFinite x → Held binary64 (val x)
+held x t h = fl-val binary64 x t h
+
+range : (x : Float) → T (fits binary64 x) → IsFinite x → InRange binary64 (val x)
+range x t h = Good_in_range x (h, t)
+
+-- The sign bit of a finite float, and the side of 0 its value is on.
+sign-cases : (x : Float) → IsFinite x
+    → ((is_sign_negative x ≡ false) × (𝟘 ≤ val x)) ⊎ ((is_sign_negative x ≡ true) × (val x ≤ 𝟘))
+unfolding val
+sign-cases (fin false m e) _ = inl (refl, //_nonneg _ _)
+sign-cases (fin true m e) _ =
+    let n : 𝟘 ≤ Nat.◌*◌ m (up e) // down e = //_nonneg _ _ in
+    inr (refl, lin n (reify atom) unfold follows in tt)
+sign-cases (nan _ _ _) h = absurd h
+sign-cases (inf _) h = absurd h
+
+-- Between, read from the values.
+between-of : (a b r : Float) → IsFinite a → IsFinite b → IsFinite r → Btw (val a) (val b) (val r) → Between a b r
+between-of a b r A B R h = (to_true _ ((le_iff a r A R).1 h.0), to_true _ ((le_iff r b R B).1 h.1))
+
+either-of : (a b r : Float) (q : ℚ) → IsFinite a → IsFinite b → HasVal r q
+    → Btw (val a) (val b) q ⊎ Btw (val b) (val a) q → Between a b r ⊎ Between b a r
+either-of a b r q A B R h = elim h [
+  | inl k ↦ inl (between-of a b r A B R.0 (subst (Btw (val a) (val b)) (sym R.1) k))
+  | inr k ↦ inr (between-of b a r B A R.0 (subst (Btw (val b) (val a)) (sym R.1) k))
+]
+
+one-fits : T (fits binary64 one)
+unfolding fits
+one-fits = tt
+
+val-one : val one ≡ 𝟙
+unfolding val
+val-one = refl
+
+val-zero : val positive_zero ≡ 𝟘
+unfolding val
+val-zero = refl
+
+-- ---- interpolate
+
+pub floats-interpolate-returns-clause-between : needs.floats-interpolate-returns-clause-between-goal
+floats-interpolate-returns-clause-between known fa fb f0 f1 =
+    let a = known.args.left in
+    let b = known.args.right in
+    let x = known.args.fraction in
+    let ta = known.ranges.left.0 in
+    let tb = known.ranges.right.0 in
+    let tx = known.ranges.fraction.0 in
+    let fx : IsFinite x = finite_between positive_zero one x tt tt f0 (ap (λ c. c || eq x one) f1) in
+    let x0 : 𝟘 ≤ val x = subst (λ q. q ≤ val x) val-zero ((le_iff positive_zero x tt fx).0 (of_true _ f0)) in
+    let x1 : val x < 𝟙 = subst (λ q. val x < q) val-one ((lt_iff x one fx tt).0 (of_true _ f1)) in
+    let HA = held a ta fa in
+    let HB = held b tb fb in
+    let HX = held x tx fx in
+    elim known.if-left-right.branch [
+      | inl way ↦
+          let same : val a ≡ val b = (eq_iff a b fa fb).0 (of_true _ way.if-left-right.is) in
+          subst (λ r. Between a b r ⊎ Between b a r) (sym way.value-is)
+            (inl (between-of a b a fa fb fa (lin same (reify atom) unfold follows in tt, lin same (reify atom) unfold follows in tt)))
+      | inr way ↦
+          let sa = way.is_sign_negative.ensures.value in
+          let sb = way.is_sign_negative-else-left-right.ensures.value in
+          let chosen = way.if-is_sign_negative-is_sign_negative in
+          subst (λ r. Between a b r ⊎ Between b a r) (sym way.value-is) (elim chosen.branch [
+            | inl w ↦
+                let eq : beq (is_sign_negative a) (is_sign_negative b) ≡ true = sym (ap₂ beq sa sb) ∙ w.if-is_sign_negative-is_sign_negative.is in
+                let signs : ((𝟘 ≤ val a) × (𝟘 ≤ val b)) ⊎ ((val a ≤ 𝟘) × (val b ≤ 𝟘)) =
+                  elim (sign-cases a fa) [
+                    | inl (pa, va) ↦ elim (sign-cases b fb) [
+                        | inl (pb, vb) ↦ inl (va, vb)
+                        | inr (pb, vb) ↦ absurd (false≢true (sym (ap₂ beq pa pb) ∙ eq))
+                      ]
+                    | inr (pa, va) ↦ elim (sign-cases b fb) [
+                        | inl (pb, vb) ↦ absurd (false≢true (sym (ap₂ beq pa pb) ∙ eq))
+                        | inr (pb, vb) ↦ inr (va, vb)
+                      ]
+                  ] in
+                let Q = same_sign_q (val a) (val b) (val x) HA HB HX x0 x1 (range a ta fa) (range b tb fb) signs in
+                let S : HasVal w.sub.result (fl binary64 (val b - val a)) =
+                  res _ _ _ (w.sub.ensures.value ∙ ap₂ (sub binary64) (arg b tb fb) (arg a ta fa)) (sub_val binary64 b a fb fa Q.0) in
+                let M : HasVal w.mul.result (fl binary64 (fl binary64 (val b - val a) * val x)) =
+                  res _ _ _ (w.mul.ensures.value ∙ ap₂ (mul binary64) (arg _ w.sub.range.0 S.0) (arg x tx fx))
+                    (subst (λ q. HasVal (mul binary64 w.sub.result x) (fl binary64 (q * val x))) S.1
+                      (mul_val binary64 w.sub.result x S.0 fx (subst (λ q. InRange binary64 (q * val x)) (sym S.1) Q.1))) in
+                let R : HasVal w.add.result (fl binary64 (val a + fl binary64 (fl binary64 (val b - val a) * val x))) =
+                  res _ _ _ (w.add.ensures.value ∙ ap₂ (add binary64) (arg a ta fa) (arg _ w.mul.range.0 M.0))
+                    (subst (λ q. HasVal (add binary64 a w.mul.result) (fl binary64 (val a + q))) M.1
+                      (add_val binary64 a w.mul.result fa M.0 (subst (λ q. InRange binary64 (val a + q)) (sym M.1) Q.2))) in
+                subst (λ r. Between a b r ⊎ Between b a r) (sym w.value-is) (either-of a b _ _ fa fb R Q.3)
+            | inr w ↦
+                let ne : beq (is_sign_negative a) (is_sign_negative b) ≡ false = sym (ap₂ beq sa sb) ∙ w.if-is_sign_negative-is_sign_negative.is in
+                let signs : ((val a ≤ 𝟘) × (𝟘 ≤ val b)) ⊎ ((𝟘 ≤ val a) × (val b ≤ 𝟘)) =
+                  elim (sign-cases a fa) [
+                    | inl (pa, va) ↦ elim (sign-cases b fb) [
+                        | inl (pb, vb) ↦ absurd (false≢true (sym ne ∙ ap₂ beq pa pb))
+                        | inr (pb, vb) ↦ inr (va, vb)
+                      ]
+                    | inr (pa, va) ↦ elim (sign-cases b fb) [
+                        | inl (pb, vb) ↦ inl (va, vb)
+                        | inr (pb, vb) ↦ absurd (false≢true (sym ne ∙ ap₂ beq pa pb))
+                      ]
+                  ] in
+                let x1' : val x ≤ 𝟙 = lin x1 (reify atom) unfold follows in tt in
+                let Q = opposite_sign_q (val a) (val b) (val x) HA HB x0 x1' (range a ta fa) (range b tb fb) signs in
+                let C : HasVal w.sub-else-is_sign_negative-is_sign_negative.result (fl binary64 (𝟙 - val x)) =
+                  res _ _ _ (w.sub-else-is_sign_negative-is_sign_negative.ensures.value ∙ ap₂ (sub binary64) (arg one one-fits tt) (arg x tx fx))
+                    (subst (λ q. HasVal (sub binary64 one x) (fl binary64 (q - val x))) val-one
+                      (sub_val binary64 one x tt fx (subst (λ q. InRange binary64 (q - val x)) (sym val-one) Q.0))) in
+                let c = w.sub-else-is_sign_negative-is_sign_negative.result in
+                let X : HasVal w.mul-else-is_sign_negative-is_sign_negative.result (fl binary64 (val a * fl binary64 (𝟙 - val x))) =
+                  res _ _ _ (w.mul-else-is_sign_negative-is_sign_negative.ensures.value ∙ ap₂ (mul binary64) (arg a ta fa) (arg c w.sub-else-is_sign_negative-is_sign_negative.range.0 C.0))
+                    (subst (λ q. HasVal (mul binary64 a c) (fl binary64 (val a * q))) C.1
+                      (mul_val binary64 a c fa C.0 (subst (λ q. InRange binary64 (val a * q)) (sym C.1) Q.1))) in
+                let Y : HasVal w.mul-else-is_sign_negative-is_sign_negative-2.result (fl binary64 (val b * val x)) =
+                  res _ _ _ (w.mul-else-is_sign_negative-is_sign_negative-2.ensures.value ∙ ap₂ (mul binary64) (arg b tb fb) (arg x tx fx))
+                    (mul_val binary64 b x fb fx Q.2) in
+                let xr = w.mul-else-is_sign_negative-is_sign_negative.result in
+                let yr = w.mul-else-is_sign_negative-is_sign_negative-2.result in
+                let R : HasVal w.add-else-is_sign_negative-is_sign_negative.result
+                    (fl binary64 (fl binary64 (val a * fl binary64 (𝟙 - val x)) + fl binary64 (val b * val x))) =
+                  res _ _ _ (w.add-else-is_sign_negative-is_sign_negative.ensures.value ∙ ap₂ (add binary64) (arg xr w.mul-else-is_sign_negative-is_sign_negative.range.0 X.0) (arg yr w.mul-else-is_sign_negative-is_sign_negative-2.range.0 Y.0))
+                    (subst (λ q. HasVal (add binary64 xr yr) (fl binary64 (q + fl binary64 (val b * val x)))) X.1
+                      (subst (λ q. HasVal (add binary64 xr yr) (fl binary64 (val xr + q))) Y.1
+                        (add_val binary64 xr yr X.0 Y.0
+                          (subst (λ q. InRange binary64 (val xr + q)) (sym Y.1)
+                            (subst (λ q. InRange binary64 (q + fl binary64 (val b * val x))) (sym X.1) Q.3))))) in
+                subst (λ r. Between a b r ⊎ Between b a r) (sym w.value-is) (either-of a b _ _ fa fb R Q.4)
+          ])
+    ]
+
+-- ---- merged_mean
+
+-- A comparison that fails reads as the opposite order of the values.
+not-lt : (x y : Float) → IsFinite x → IsFinite y → lt x y ≡ false → val y ≤ val x
+not-lt x y X Y h = elim (≤_dec (val y) (val x)) [
+  | inl ok ↦ ok
+  | inr less ↦ absurd (false≢true (sym h ∙ to_true _ ((lt_iff x y X Y).1 less)))
+]
+
+yes-lt : (x y : Float) → IsFinite x → IsFinite y → lt x y ≡ true → val x < val y
+yes-lt x y X Y h = (lt_iff x y X Y).0 (of_true _ h)
+
+finite-of : (x : Float) → is_finite x ≡ true → IsFinite x
+finite-of (fin _ _ _) _ = tt
+finite-of (nan _ _ _) h = absurd (false≢true h)
+finite-of (inf _) h = absurd (false≢true h)
+
+finite-is : (x : Float) → IsFinite x → is_finite x ≡ true
+finite-is (fin _ _ _) _ = refl
+finite-is (nan _ _ _) h = absurd h
+finite-is (inf _) h = absurd h
+
+-- A weight above +0 is finite or +∞.
+heavy-cases : (n : Float) → lt positive_zero n ≡ true → IsFinite n ⊎ (n ≡ inf false)
+heavy-cases (fin _ _ _) _ = inl tt
+heavy-cases (inf false) _ = inr refl
+heavy-cases (inf true) h = absurd (false≢true h)
+heavy-cases (nan _ _ _) h = absurd (false≢true h)
+
+-- A finite weight over +∞.
+div-inf : (w : Float) → IsFinite w → HasVal (div binary64 w (inf false)) 𝟘
+div-inf (fin s m e) _ = (tt, zero-val _ _)
+div-inf (nan _ _ _) h = absurd h
+div-inf (inf _) h = absurd h
+
+fl-zero : fl binary64 𝟘 ≡ 𝟘
+fl-zero = fl-nat binary64 0 omega
+
+pub floats-merged_mean-returns-clause-between : needs.floats-merged_mean-returns-clause-between-goal
+floats-merged_mean-returns-clause-between known fo fm fw w0 wn n0 =
+    let o = known.args.old in
+    let m = known.args.mean in
+    let w = known.args.weight in
+    let n = known.args.new_weight in
+    let to = known.ranges.old.0 in
+    let tm = known.ranges.mean.0 in
+    let tw = known.ranges.weight.0 in
+    let tn = known.ranges.new_weight.0 in
+    let VW0 : 𝟘 ≤ val w = subst (λ q. q ≤ val w) val-zero ((le_iff positive_zero w tt fw).0 (of_true _ w0)) in
+    let f = known.div-added_fraction.result in
+    let tf = known.div-added_fraction.range.0 in
+    let one1 : Held binary64 𝟙 = fl-nat binary64 1 omega in
+    let FB : IsFinite f × (𝟘 ≤ val f) × (val f ≤ 𝟙) = elim (heavy-cases n n0) [
+      | inl fn ↦
+          let VWN : val w ≤ val n = (le_iff w n fw fn).0 (of_true _ wn) in
+          let VN0 : 𝟘 < val n = subst (λ q. q < val n) val-zero ((lt_iff positive_zero n tt fn).0 (of_true _ n0)) in
+          let iv = mul-inv_of_pos (val n) VN0 in
+          let ip = inv-pos (val n) VN0 in
+          let q : ℚ = val w / val n in
+          let qis : q ≡ val w * inv (val n) = refl in
+          let q0 : 𝟘 ≤ q = lin (qis & VW0 ✕ ip) (reify atom) unfold follows in tt in
+          let q1 : q ≤ 𝟙 = lin (qis & iv & VWN ✕ ip) (reify atom) unfold follows in tt in
+          let FD : HasVal f (fl binary64 q) =
+            res _ _ _ (known.div-added_fraction.ensures.value ∙ ap₂ (div binary64) (arg w tw fw) (arg n tn fn))
+              (div_val binary64 w n fw fn (λ z. absurd (lin (z & VN0) (reify atom) unfold follows in tt))
+                (lin (q0 & q1) (reify atom) unfold follows in tt, lin (q0 & q1) (reify atom) unfold follows in tt)) in
+          (FD.0, subst (λ z. 𝟘 ≤ z) (sym FD.1) (fl_nonneg binary64 _ q0),
+            subst (λ z. z ≤ 𝟙) (sym FD.1) (subst (λ z. fl binary64 q ≤ z) one1 (fl_mono binary64 _ _ q1)))
+      | inr ni ↦
+          let FD : HasVal f 𝟘 =
+            res _ _ _ (known.div-added_fraction.ensures.value ∙ ap₂ (div binary64) (arg w tw fw) (ap (rounded binary64) ni)) (div-inf w fw) in
+          (FD.0, lin FD.1 (reify atom) unfold follows in tt, lin FD.1 (reify atom) unfold follows in tt)
+    ] in
+    let ff = FB.0 in
+    let F0 = FB.1 in
+    let F1 = FB.2 in
+    let RO = range o to fo in
+    let RM = range m tm fm in
+    let c = known.add-combined.result in
+    elim known.after-if-not-is_finite.branch [
+      | inl way ↦
+          -- the fallback: its fraction is below 1, for with 1 the combined mean is the mean
+          let below : val f < 𝟙 = elim (≤_dec 𝟙 (val f)) [
+            | inr lt1 ↦ lt1
+            | inl ge1 ↦
+                let f_is : val f ≡ 𝟙 = lin (ge1 & F1) (reify atom) unfold follows in tt in
+                let S : HasVal known.sub.result (fl binary64 (𝟙 - val f)) =
+                  res _ _ _ (known.sub.ensures.value ∙ ap₂ (sub binary64) (arg one one-fits tt) (arg f tf ff))
+                    (subst (λ z. HasVal (sub binary64 one f) (fl binary64 (z - val f))) val-one
+                      (sub_val binary64 one f tt ff (lin (f_is & val-one & RO) (reify atom) unfold follows in tt,
+                        lin (f_is & val-one & RO) (reify atom) unfold follows in tt))) in
+                let s0 : val known.sub.result ≡ 𝟘 =
+                  S.1 ∙ ap (fl binary64) {x = 𝟙 - val f} {y = 𝟘} (lin f_is (reify atom) unfold follows in tt) ∙ fl-zero in
+                let p0 : val o * val known.sub.result ≡ 𝟘 =
+                  ap (λ z. val o * z) s0 ∙ ring (reify atom) unfold alike in tt in
+                let M : HasVal known.mul.result (fl binary64 (val o * val known.sub.result)) =
+                  res _ _ _ (known.mul.ensures.value ∙ ap₂ (mul binary64) (arg o to fo) (arg _ known.sub.range.0 S.0))
+                    (mul_val binary64 o _ fo S.0 (lin (p0 & RO) (reify atom) unfold follows in tt, lin (p0 & RO) (reify atom) unfold follows in tt)) in
+                let m0 : val known.mul.result ≡ 𝟘 = M.1 ∙ ap (fl binary64) p0 ∙ fl-zero in
+                let p1 : val m * val f ≡ val m = ap (λ z. val m * z) f_is ∙ ring (reify atom) unfold alike in tt in
+                let M2 : HasVal known.mul-2.result (fl binary64 (val m * val f)) =
+                  res _ _ _ (known.mul-2.ensures.value ∙ ap₂ (mul binary64) (arg m tm fm) (arg f tf ff))
+                    (mul_val binary64 m f fm ff (lin (p1 & RM) (reify atom) unfold follows in tt, lin (p1 & RM) (reify atom) unfold follows in tt)) in
+                let m2 : val known.mul-2.result ≡ val m = M2.1 ∙ ap (fl binary64) p1 ∙ held m tm fm in
+                let C : HasVal c (fl binary64 (val known.mul.result + val known.mul-2.result)) =
+                  res _ _ _ (known.add-combined.ensures.value ∙ ap₂ (add binary64) (arg _ known.mul.range.0 M.0) (arg _ known.mul-2.range.0 M2.0))
+                    (add_val binary64 _ _ M.0 M2.0 (lin (m0 & m2 & RM) (reify atom) unfold follows in tt, lin (m0 & m2 & RM) (reify atom) unfold follows in tt)) in
+                let cm : val c ≡ val m =
+                  C.1 ∙ ap (fl binary64) {x = val known.mul.result + val known.mul-2.result} {y = val m} (lin (m0 & m2) (reify atom) unfold follows in tt)
+                    ∙ held m tm fm in
+                let fc : IsFinite c = C.0 in
+                elim way.after-if-not-is_finite-2.branch [
+                  | inl w2 ↦ elim w2.after-if-not-is_finite-3.branch [
+                      | inl w3 ↦ absurd (false≢true (sym w3.if-not-is_finite.is ∙ known.is_finite.ensures.value ∙ finite-is c fc))
+                      | inr w3 ↦
+                          let l = yes-lt c m fc fm w3.if-combined-mean.is in
+                          lin (l & cm) (reify atom) unfold follows in tt
+                    ]
+                  | inr w2 ↦
+                      let l = yes-lt m c fm fc w2.if-combined-mean-then-combined-old.is in
+                      lin (l & cm) (reify atom) unfold follows in tt
+                ]
+          ] in
+          let lt1 : lt f one ≡ true = to_true _ ((lt_iff f one ff tt).1 (subst (λ z. val f < z) (sym val-one) below)) in
+          let le0 : le positive_zero f ≡ true = to_true _ ((le_iff positive_zero f tt ff).1 (subst (λ z. z ≤ val f) (sym val-zero) F0)) in
+          subst (λ r. Between o m r ⊎ Between m o r) (sym way.value-is) (way.interpolate.ensures.between fo fm le0 lt1)
+      | inr way ↦
+          let fc : IsFinite c = finite-of c (sym known.is_finite.ensures.value ∙ way.if-not-is_finite.is) in
+          let low : (val o ≤ val c) ⊎ (val m ≤ val c) = elim way.not-then-combined-old-2.branch [
+            | inl w ↦ inl (not-lt c o fc fo w.if-combined-old.is)
+            | inr w ↦ inr (not-lt c m fc fm w.if-combined-mean.is)
+          ] in
+          let high : (val c ≤ val o) ⊎ (val c ≤ val m) = elim way.not-then-combined-old.branch [
+            | inl w ↦ inl (not-lt o c fo fc w.if-combined-old-else-combined-old.is)
+            | inr w ↦ inr (not-lt m c fm fc w.if-combined-mean-then-combined-old.is)
+          ] in
+          subst (λ r. Between o m r ⊎ Between m o r) (sym way.value-is) (elim (≤_dec (val o) (val m)) [
+            | inl om ↦
+                let lo : val o ≤ val c = elim low [ | inl h ↦ h | inr h ↦ lin (h & om) (reify atom) unfold follows in tt ] in
+                let hi : val c ≤ val m = elim high [ | inl h ↦ lin (h & om) (reify atom) unfold follows in tt | inr h ↦ h ] in
+                inl (between-of o m c fo fm fc (lo, hi))
+            | inr mo ↦
+                let lo : val m ≤ val c = elim low [ | inl h ↦ lin (h & mo) (reify atom) unfold follows in tt | inr h ↦ h ] in
+                let hi : val c ≤ val o = elim high [ | inl h ↦ h | inr h ↦ lin (h & mo) (reify atom) unfold follows in tt ] in
+                inr (between-of m o c fm fo fc (lo, hi))
+          ])
+    ]
+
+-- ---- merge
+
+-- A weight above +0 that fits, plus another above +0, rounded once, is at least it.
+le-add-right : (x y : Float) → lt positive_zero x ≡ true → lt positive_zero y ≡ true → T (fits binary64 y) → IsFinite y
+    → le y (add binary64 x y) ≡ true
+le-add-right (fin s m e) (fin t n d) hx hy fy _ =
+    let x = fin s m e in
+    let y = fin t n d in
+    let x_size : 𝟘 < val x = subst (λ q. q < val x) val-zero ((lt_iff positive_zero x tt tt).0 (of_true _ hx)) in
+    let y_size : 𝟘 < val y = subst (λ q. q < val y) val-zero ((lt_iff positive_zero y tt tt).0 (of_true _ hy)) in
+    let some : ¬ (val x + val y ≡ 𝟘) = λ z. absurd (lin (z & x_size & y_size) (reify atom) unfold follows in tt) in
+    let sum_is : add binary64 x y ≡ round_rat binary64 (val x + val y) = add_rounds binary64 x y tt tt some in
+    let above : T (le (round_rat binary64 (val y)) (round_rat binary64 (val x + val y))) =
+      round_rat_mono binary64 _ _ (lin x_size (reify atom) unfold follows in tt) in
+    let y_is : round_rat binary64 (val y) ≡ y = round_rat-val binary64 y fy y_size in
+    to_true _ (subst (λ r. T (le r (add binary64 x y))) y_is (subst (λ r. T (le (round_rat binary64 (val y)) r)) (sym sum_is) above))
+le-add-right (inf false) (fin t n d) _ hy _ _ = le-infinity (fin t n d) hy
+le-add-right (inf true) _ hx _ _ _ = absurd (false≢true hx)
+le-add-right (nan _ _ _) _ hx _ _ _ = absurd (false≢true hx)
+le-add-right (fin _ _ _) (inf _) _ _ _ h = absurd h
+le-add-right (fin _ _ _) (nan _ _ _) _ _ _ h = absurd h
+le-add-right (inf false) (inf _) _ _ _ h = absurd h
+le-add-right (inf false) (nan _ _ _) _ _ _ h = absurd h
+
+-- An order with a finite float doesn't look at a NaN's bits.
+le-canonical-right : (y r : Float) → IsFinite y → le y (canonicalize r) ≡ le y r
+le-canonical-right (fin _ _ _) (nan _ _ _) _ = refl
+le-canonical-right (fin _ _ _) (inf _) _ = refl
+le-canonical-right (fin _ _ _) (fin _ _ _) _ = refl
+le-canonical-right (nan _ _ _) _ h = absurd h
+le-canonical-right (inf _) _ h = absurd h
+
+pub floats-merge-returns-clause-means : needs.floats-merge-returns-clause-means-goal
+floats-merge-returns-clause-means known lo hi fo fm fw h0 hw bo bm =
+    let w0 = known.args.weight0 in
+    let w = known.args.weight in
+    let r = known.add-new_weight.result in
+    let exact : canonicalize r ≡ add binary64 w0 w =
+      known.add-new_weight.ensures.value
+        ∙ ap (λ x. add binary64 x (rounded binary64 w)) (rounded_same binary64 w0 known.ranges.weight0.0)
+        ∙ ap (add binary64 (canonicalize w0)) (rounded_same binary64 w known.ranges.weight.0)
+        ∙ add_canonical w0 w in
+    let wr : le w r ≡ true =
+      sym (le-canonical-right w r fw) ∙ ap (le w) exact ∙ le-add-right w0 w h0 hw known.ranges.weight.0 fw in
+    let rp : lt positive_zero r ≡ true =
+      sym (lt-canonicalize r) ∙ ap (lt positive_zero) exact ∙ positive-add w0 w (positive-le w0 h0) hw known.ranges.weight.0 in
+    let two = known.merged_mean.ensures.between fo fm fw (positive-le w hw) wr rp in
+    elim two [
+      | inl k ↦ between-of-ends lo hi _ _ _ bo bm (inr (inr k))
+      | inr k ↦ between-of-ends lo hi _ _ _ bm bo (inr (inr k))
+    ]
+
+-- ---- Centroid::merge
+
+pub digest-impl-Centroid-merge-returns-clause-means : needs.digest-impl-Centroid-merge-returns-clause-means-goal
+digest-impl-Centroid-merge-returns-clause-means known lo hi flo fhi fo fm fw ho hw bo bm =
+    let b = known.merge-new_mean.ensures.means lo hi fo fm fw ho hw bo bm in
+    let e : known.args.self.new.mean ≡ known.merge-new_mean.result.0 = ap (λ c. c.mean) known.end-self in
+    subst (λ x. IsFinite x × Between lo hi x) (sym e) (finite_between lo hi _ flo fhi b.0 b.1, b)
+
+-- ---- Greedy::push
+
+pub compress-impl-Greedy-push-returns-clause-means : needs.compress-impl-Greedy-push-returns-clause-means-goal
+compress-impl-Greedy-push-returns-clause-means known lo hi flo fhi fnm fnw bn fcm bcm before =
+    let curr : known.args.self.new.curr ≡ known.if-weight_so_far-limit.self-curr = ap (λ s. s.curr) known.end-self in
+    elim known.if-weight_so_far-limit.branch [
+      | inl way ↦
+          let r = way.merge.ensures.means lo hi flo fhi fcm fnm fnw known.ranges.self-invariant.weighed known.requires.unnamed-1 bcm bn in
+          let c2 : known.args.self.new.curr ≡ way.borrow-merge.new = curr ∙ way.self-curr-is in
+          let r2 = subst (λ c. IsFinite c.mean × Between lo hi c.mean) (sym c2) r in
+          (r2.0, r2.1, subst (λ l. All l (λ c. IsFinite c.mean × Between lo hi c.mean)) (sym way.end-compressed) before)
+      | inr way ↦
+          let c2 : known.args.self.new.curr ≡ known.args.next = curr ∙ way.self-curr-is in
+          let r2 = subst (λ c. IsFinite c.mean × Between lo hi c.mean) (sym c2) (fnm, bn) in
+          (r2.0, r2.1, subst (λ l. All l (λ c. IsFinite c.mean × Between lo hi c.mean)) (sym way.push.ensures.value)
+              (all-snoc (λ c. IsFinite c.mean × Between lo hi c.mean) _ _ before (fcm, bcm)))
+    ]
+
+-- ---- compress_centroids
+
+pub compress-compress_centroids-returns-clause-means : needs.compress-compress_centroids-returns-clause-means-goal
+compress-compress_centroids-returns-clause-means known lo hi flo fhi all fw =
+    let P = λ (c : digest-Centroid-Value). IsFinite c.mean × Between lo hi c.mean in
+    let o = known.loop-i.invariant.4 lo hi flo fhi all fw in
+    known.sort_centroids.ensures.inside lo hi
+      (subst (λ l. All l P) (sym known.push-2.ensures.value) (all-snoc P _ _ o.2 (o.0, o.1)))
+
+-- ---- The lanes
+
+pub compress-impl-Lane-next_bucket-returns-clause-means : needs.compress-impl-Lane-next_bucket-returns-clause-means-goal
+compress-impl-Lane-next_bucket-returns-clause-means known lo hi vals fc bc before =
+    let P = λ (c : digest-Centroid-Value). IsFinite c.mean × Between lo hi c.mean in
+    let v = all-at (λ (x : Float). IsFinite x × Between lo hi x) _ _ _ vals known.element-values.is in
+    let curr : known.args.self.new.curr.mean ≡ known.element-values.value =
+      ap (λ s. s.curr.mean) known.end-self ∙ known.new-curr.ensures.value.0 in
+    let r = subst (λ x. IsFinite x × Between lo hi x) (sym curr) v in
+    (r.0, r.1, subst (λ l. All l P) (sym known.push.ensures.value) (all-snoc P _ _ before (fc, bc)))
