@@ -1,0 +1,12 @@
+{
+  "name": "tdigest-rattle",
+  "version": "0.1.0",
+  "description": "Use tdigest-rattle, the t-digest for Rattle: streaming quantiles, ranks and trimmed means in bounded memory, mergeable digests, and proofs of what push, flush and the merges do to the count, the sum and the extrema.",
+  "author": {
+    "name": "jiayaoqijia",
+    "url": "https://github.com/jiayaoqijia"
+  },
+  "license": "GPL-3.0-only",
+  "homepage": "https://github.com/jiayaoqijia/tdigest-rattle",
+  "repository": "https://github.com/jiayaoqijia/tdigest-rattle"
+}

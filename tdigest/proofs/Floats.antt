@@ -1,0 +1,271 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- The steps that round, and what a sum of counts keeps: a count is +0 or above +0, and a count of whole numbers
+-- stays exact up to 2^53.
+from RattleGenerated.Prelude use ThisTarget
+mod Floats {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+use Rattle.tdigest.crate.needs {𝓁} as needs
+from Rattle.tdigest.specs use Counted, float, one, positive_zero
+from RattleFloats.Proofs.Compare use le_iff, lt_iff
+from RattleFloats.Proofs.FloatOps use val-zero
+from RattleFloats.Proofs.Results use add_rounds
+from RattleFloats.Proofs.RoundRat use round_rat-//, round_rat-val, round_rat_mono
+from RattleFloats.Proofs.Whole use of_int_exact
+from RattleFloats.Rounds use round_rat
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌
+from RattleFloats.Value use IsFinite, val
+from RattleIeee.Arithmetic use add, mul
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use Float, binary64, canonical_nan, canonicalize, fin, inf, is_nan, nan
+from RattleIntegers.Integer use pos
+from RattleSep.Proofs.Floats use rounded_same
+from RattleSep.Proofs.Ieee.Chain use lt_of_lt_of_le
+from RattleSep.Proofs.Ieee.Class use fits
+from RattleSep.Proofs.Ieee.Fits use add-fits, of_int-fits
+from RattleTriples.Tests use T
+from native.Rat use nat-add, nat_mono
+from reals.Rational.Rat use nat, ℚ, 𝟘, 𝟙, ◌+◌, ◌//◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, false, false≢true, true, ◌||◌
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bools and tests
+
+pub of_true : (b : Bool) → b ≡ true → T b
+of_true b h = subst T (sym h) tt
+
+pub to_true : (b : Bool) → T b → b ≡ true
+to_true true _ = refl
+to_true false h = absurd h
+
+-- ---- An operation doesn't look at a NaN's bits
+
+pub add_canonical : (x y : Float) → add binary64 (canonicalize x) (canonicalize y) ≡ add binary64 x y
+add_canonical (nan _ _ _) y = refl
+add_canonical (inf s) (nan _ _ _) = refl
+add_canonical (inf s) (inf t) = refl
+add_canonical (inf s) (fin t n d) = refl
+add_canonical (fin s m e) (nan _ _ _) = refl
+add_canonical (fin s m e) (inf t) = refl
+add_canonical (fin s m e) (fin t n d) = refl
+
+pub floats-add-returns : needs.floats-add-returns-goal
+floats-add-returns known =
+    let a = known.args.a in
+    let b = known.args.b in
+    known.add.ensures.value
+    ∙ ap (λ x. add binary64 x (rounded binary64 b)) (rounded_same binary64 a known.ranges.a.0)
+    ∙ ap (add binary64 (canonicalize a)) (rounded_same binary64 b known.ranges.b.0)
+    ∙ add_canonical a b
+
+pub mul_canonical : (x y : Float) → mul binary64 (canonicalize x) (canonicalize y) ≡ mul binary64 x y
+mul_canonical (nan _ _ _) y = refl
+mul_canonical (inf s) (nan _ _ _) = refl
+mul_canonical (inf s) (inf t) = refl
+mul_canonical (inf s) (fin t n d) = refl
+mul_canonical (fin s m e) (nan _ _ _) = refl
+mul_canonical (fin s m e) (inf t) = refl
+mul_canonical (fin s m e) (fin t n d) = refl
+
+pub floats-mul-returns : needs.floats-mul-returns-goal
+floats-mul-returns known =
+    let a = known.args.a in
+    let b = known.args.b in
+    known.mul.ensures.value
+    ∙ ap (λ x. mul binary64 x (rounded binary64 b)) (rounded_same binary64 a known.ranges.a.0)
+    ∙ ap (mul binary64 (canonicalize a)) (rounded_same binary64 b known.ranges.b.0)
+    ∙ mul_canonical a b
+
+pub add-canonical-left : (x y : Float) → add binary64 (canonicalize x) y ≡ add binary64 x y
+add-canonical-left (nan _ _ _) y = refl
+add-canonical-left (inf _) y = refl
+add-canonical-left (fin _ _ _) y = refl
+
+-- A comparison with a number doesn't look at a NaN's bits either.
+pub lt-canonicalize : (x : Float) → lt positive_zero (canonicalize x) ≡ lt positive_zero x
+lt-canonicalize (nan _ _ _) = refl
+lt-canonicalize (inf _) = refl
+lt-canonicalize (fin _ _ _) = refl
+
+pub le-canonicalize : (x : Float) → le positive_zero (canonicalize x) ≡ le positive_zero x
+le-canonicalize (nan _ _ _) = refl
+le-canonicalize (inf _) = refl
+le-canonicalize (fin _ _ _) = refl
+
+-- Only +0 forgets its NaN's bits into +0.
+pub canonicalize-zero : (x : Float) → canonicalize x ≡ positive_zero → x ≡ positive_zero
+canonicalize-zero (nan _ _ _) h = absurd (nan_is_not_zero h)
+  where
+    nan_is_not_zero : canonical_nan ≡ positive_zero → ⊥
+    nan_is_not_zero same = false≢true (sym (ap is_nan same))
+canonicalize-zero (inf _) h = h
+canonicalize-zero (fin _ _ _) h = h
+
+-- ---- Counts
+
+pub positive-le : (x : Float) → lt positive_zero x ≡ true → le positive_zero x ≡ true
+positive-le x h = ap (λ b. b || eq positive_zero x) h
+
+pub zero-add-zero : add binary64 positive_zero positive_zero ≡ positive_zero
+zero-add-zero = refl
+
+pub one-positive : lt positive_zero one ≡ true
+one-positive = refl
+
+pub one-fits : T (fits binary64 one)
+unfolding fits
+one-fits = tt
+
+-- A sum with a positive float that fits is positive.
+pub positive-add : (x y : Float)
+    → le positive_zero x ≡ true → lt positive_zero y ≡ true → T (fits binary64 y)
+    → lt positive_zero (add binary64 x y) ≡ true
+positive-add (fin s m e) (fin t n d) x_from y_from y_fits =
+    let x = fin s m e in
+    let y = fin t n d in
+    let zero_is : val positive_zero ≡ 𝟘 = val-zero false _ in
+    let x_size : 𝟘 ≤ val x = subst (λ q. q ≤ val x) zero_is ((le_iff positive_zero x tt tt).0 (of_true _ x_from)) in
+    let y_size : 𝟘 < val y = subst (λ q. q < val y) zero_is ((lt_iff positive_zero y tt tt).0 (of_true _ y_from)) in
+    let some : ¬ (val x + val y ≡ 𝟘) = λ z. absurd (lin (z & x_size & y_size) (reify atom) unfold follows in tt) in
+    let sum_is : add binary64 x y ≡ round_rat binary64 (val x + val y) = add_rounds binary64 x y tt tt some in
+    let above : T (le (round_rat binary64 (val y)) (round_rat binary64 (val x + val y))) =
+      round_rat_mono binary64 _ _ (lin (x_size) (reify atom) unfold follows in tt) in
+    let y_is : round_rat binary64 (val y) ≡ y = round_rat-val binary64 y y_fits y_size in
+    let above_y : T (le y (add binary64 x y)) =
+      subst (λ r. T (le r (add binary64 x y))) y_is (subst (λ r. T (le (round_rat binary64 (val y)) r)) (sym sum_is) above) in
+    to_true _ (lt_of_lt_of_le positive_zero y (add binary64 x y) (of_true _ y_from) above_y)
+positive-add (nan _ _ _) _ x_from _ _ = absurd (false≢true x_from)
+positive-add (inf _) (nan _ _ _) _ y_from _ = absurd (false≢true y_from)
+positive-add (inf s) (inf t) x_from y_from _ = grind_qf
+positive-add (inf s) (fin _ _ _) x_from _ _ = grind_qf
+positive-add (fin _ _ _) (nan _ _ _) _ y_from _ = absurd (false≢true y_from)
+positive-add (fin _ _ _) (inf t) _ y_from _ = grind_qf
+
+-- The float of a positive whole number is positive.
+pub float-positive : (n : ℕ) → N.◌<◌ 0 n → lt positive_zero (float n) ≡ true
+float-positive n positive =
+    let mono : T (le (round_rat binary64 (1 // 1)) (round_rat binary64 (n // 1))) =
+      round_rat_mono binary64 _ _ (nat_mono 1 n positive) in
+    let rounded_le : T (le (of_int binary64 (pos 1)) (float n)) =
+      subst₂ (λ a b. T (le a b)) (round_rat-// binary64 1 1 omega) (round_rat-// binary64 n 1 omega) mono in
+    to_true _ (lt_of_lt_of_le positive_zero (of_int binary64 (pos 1)) (float n) tt rounded_le)
+
+pub float-fits : (n : ℕ) → T (fits binary64 (float n))
+float-fits n = of_int-fits binary64 (pos n)
+
+-- Forgetting a NaN's bits gives a finite float only from that float.
+pub canonicalize-finite : (x y : Float) → IsFinite y → canonicalize x ≡ y → x ≡ y
+canonicalize-finite (nan _ _ _) y finite h = absurd (subst IsFinite (sym h) finite)
+canonicalize-finite (inf _) y finite h = h
+canonicalize-finite (fin _ _ _) y finite h = h
+
+-- A count of whole numbers is exact while it stays at most 2^53: one more is the float of the next number.
+pub add-one-whole : (n : ℕ) → N.◌≤◌ (suc n) (2 ^ 53) → add binary64 (float n) one ≡ float (suc n)
+add-one-whole n small =
+    let (good, value) = of_int_exact (pos n) (omega) in
+    let one_is : one ≡ of_int binary64 (pos 1) = refl in
+    let one_value : val one ≡ 𝟙 = ap val one_is ∙ (of_int_exact (pos 1) (omega)).1 in
+    let next : nat (N.◌+◌ n 1) ≡ nat (suc n) = ap nat (omega) in
+    let total : val (float n) + val one ≡ nat (suc n) =
+      ap (λ q. q + val one) value ∙ ap (λ q. nat n + q) one_value ∙ sym (nat-add n 1) ∙ next in
+    let some : ¬ (val (float n) + val one ≡ 𝟘) =
+      λ z. absurd (lin (z & total & nat_mono 1 (suc n) (omega)) (reify atom) unfold follows in tt) in
+    add_rounds binary64 (float n) one good.0 tt some
+    ∙ ap (round_rat binary64) total
+    ∙ round_rat-// binary64 (suc n) 1 omega
+
+pub add-one-exact : (n : ℕ) → N.◌≤◌ (suc n) (2 ^ 53) → val (float (suc n)) ≡ nat (suc n)
+add-one-exact n small = (of_int_exact (pos (suc n)) small).1
+
+-- ---- What the count of a digest keeps
+
+pub or-true : (a : Bool) → (a || true) ≡ true
+or-true true = refl
+or-true false = refl
+
+pub counted-le : (b : Bool) (c : Float) → Counted b c → le positive_zero c ≡ true
+counted-le true c h = ap (λ t. lt positive_zero c || t) h ∙ or-true _
+counted-le false c h = positive-le c h.0
+
+-- A count that `push` makes: the old one and 1.
+pub counted-push : (b : Bool) (old new : Float) → Counted b old → canonicalize new ≡ add binary64 old one
+    → T (fits binary64 new) → Counted false new
+counted-push b old new before is new_fits =
+    (sym (lt-canonicalize new) ∙ ap (lt positive_zero) is
+        ∙ positive-add old one (counted-le b old before) one-positive one-fits,
+      new_fits)
+
+-- A count to which a positive float that fits is added.
+pub counted-add : (b : Bool) (old y new : Float) → Counted b old → lt positive_zero y ≡ true → T (fits binary64 y)
+    → canonicalize new ≡ add binary64 old y → T (fits binary64 new) → Counted false new
+counted-add b old y new before y_from y_fits is new_fits =
+    (sym (lt-canonicalize new) ∙ ap (lt positive_zero) is ∙ positive-add old y (counted-le b old before) y_from y_fits,
+      new_fits)
+
+-- The theorem of the exact count, for `push`.
+pub count-exact : (n : ℕ) (old new : Float) → N.◌≤◌ (suc n) (2 ^ 53) → old ≡ float n
+    → canonicalize new ≡ add binary64 old one → new ≡ float (suc n)
+count-exact n old new small whole is =
+    canonicalize-finite new (float (suc n)) (of_int_exact (pos (suc n)) small).0.0
+      (is ∙ ap (λ x. add binary64 x one) whole ∙ add-one-whole n small)
+
+-- A positive result keeps no NaN's bits to forget.
+pub canonicalize-positive : (x y : Float) → lt positive_zero y ≡ true → canonicalize x ≡ y → x ≡ y
+canonicalize-positive (nan _ _ _) y positive h = absurd (false≢true (ap (lt positive_zero) h ∙ positive))
+canonicalize-positive (inf _) y positive h = h
+canonicalize-positive (fin _ _ _) y positive h = h
+
+-- ±0 is not above +0.
+pub zero-not-positive : (c : Float) → eq positive_zero c ≡ true → lt positive_zero c ≡ true → ⊥
+zero-not-positive (nan _ _ _) h _ = false≢true h
+zero-not-positive (inf _) h _ = false≢true h
+zero-not-positive (fin s m e) h p = grind_qf
+
+-- Which of the two a count is, from whether it is above +0.
+pub counted-split : (b : Bool) (c : Float) → Counted b c
+    → (lt positive_zero c ≡ true → b ≡ false) × (lt positive_zero c ≡ false → b ≡ true)
+counted-split true c h = (λ p. absurd (zero-not-positive c h p), λ _. refl)
+counted-split false c h = (λ _. refl, λ q. absurd (false≢true (sym q ∙ h.0)))
+
+-- ---- Weights
+
+-- A sum of two weights above +0, as the Rust dialect gives it, is above +0.
+pub heavy-sum : (a b r : Float) → T (fits binary64 a) → T (fits binary64 b)
+    → canonicalize r ≡ add binary64 (rounded binary64 a) (rounded binary64 b)
+    → lt positive_zero a ≡ true → lt positive_zero b ≡ true → lt positive_zero r ≡ true
+heavy-sum a b r fa fb e ha hb =
+    let exact : canonicalize r ≡ add binary64 a b =
+      e ∙ ap (λ x. add binary64 x (rounded binary64 b)) (rounded_same binary64 a fa)
+        ∙ ap (add binary64 (canonicalize a)) (rounded_same binary64 b fb)
+        ∙ add_canonical a b in
+    sym (lt-canonicalize r) ∙ ap (lt positive_zero) exact ∙ positive-add a b (positive-le a ha) hb fb
+
+pub floats-merge-returns-then-mean0-mean : needs.floats-merge-returns-then-mean0-mean-goal
+floats-merge-returns-then-mean0-mean known ha hb =
+    heavy-sum _ _ _ known.ranges.weight0.0 known.ranges.weight.0 known.add-new_weight.ensures.value ha hb
+
+pub floats-merge-returns : needs.floats-merge-returns-goal
+floats-merge-returns known ha hb =
+    heavy-sum _ _ _ known.ranges.weight0.0 known.ranges.weight.0 known.add-new_weight.ensures.value ha hb
+
+-- A sum of a weight above +0 and one above +0 that fits, rounded once, is above +0.
+pub heavy-add : (a b r : Float) → T (fits binary64 b) → canonicalize r ≡ add binary64 a b
+    → lt positive_zero a ≡ true → lt positive_zero b ≡ true → lt positive_zero r ≡ true
+heavy-add a b r fb e ha hb = sym (lt-canonicalize r) ∙ ap (lt positive_zero) e ∙ positive-add a b (positive-le a ha) hb fb
+
+-- A float above +0 is at most +∞.
+pub le-infinity : (w : Float) → lt positive_zero w ≡ true → le w (inf false) ≡ true
+le-infinity (nan _ _ _) h = absurd (false≢true h)
+le-infinity (inf s) h = grind_qf
+le-infinity (fin _ _ _) h = grind_qf
+
+-- The float of a whole number grows with it.
+pub float-mono : (a b : ℕ) → N.◌≤◌ a b → le (float a) (float b) ≡ true
+float-mono a b small =
+    let mono : T (le (round_rat binary64 (a // 1)) (round_rat binary64 (b // 1))) =
+      round_rat_mono binary64 _ _ (nat_mono a b small) in
+    to_true _ (subst₂ (λ x y. T (le x y)) (round_rat-// binary64 a 1 omega) (round_rat-// binary64 b 1 omega) mono)

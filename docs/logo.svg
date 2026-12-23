@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="tdigest-rattle: centroids along a curve of quantiles, small at the tails and large in the middle, above a check mark">
+  <rect width="128" height="128" rx="28" fill="#16213a"/>
+  <path d="M16 78 C 40 76, 46 30, 64 30 C 82 30, 88 76, 112 78" fill="none" stroke="#4f6fa8" stroke-width="3" stroke-linecap="round"/>
+  <g fill="#7fa7ff">
+    <circle cx="20" cy="78" r="3"/>
+    <circle cx="33" cy="74" r="5"/>
+    <circle cx="47" cy="52" r="8"/>
+    <circle cx="64" cy="31" r="10"/>
+    <circle cx="81" cy="52" r="8"/>
+    <circle cx="95" cy="74" r="5"/>
+    <circle cx="108" cy="78" r="3"/>
+  </g>
+  <path d="M50 98 L60 108 L79 87" fill="none" stroke="#5fe3a1" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

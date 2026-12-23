@@ -1,0 +1,96 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the digest keeps through `push`, `flush` and the merges.
+from RattleGenerated.Prelude use ThisTarget
+mod Digest {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Prim.Native.Nat as N
+use Rattle.tdigest.crate.needs {𝓁} as needs
+from Rattle.tdigest.crate.proofs.Floats {𝓁} use
+    count-exact, counted-add, counted-push, float-positive, lt-canonicalize
+from Rattle.tdigest.specs use All, heavy, Counted, buffer_limit, float, is_none, positive_zero
+from RattleIeee.Compare use lt
+from RattleGenerated.Prelude use
+    inl, inr,
+    Bool, List, None, Some, [], eqb, false, length, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.List use lengths
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub positive-eqb : (n : ℕ) → 0 < n → eqb n 0 ≡ false
+positive-eqb n positive = grind
+
+pub digest-impl-TDigest-push-invariant_of-self : needs.digest-impl-TDigest-push-invariant_of-self-goal
+digest-impl-TDigest-push-invariant_of-self known =
+    let old = known.ranges.self-invariant in
+    let centroids = known.if-len-buffer_limit.self-centroids in
+    let buffer = known.if-len-buffer_limit.self-buffer in
+    let sizes : (0 < length centroids + length buffer) × (length buffer < buffer_limit known.args.self.old.max_size) =
+      elim known.if-len-buffer_limit.branch [
+      | inl way ↦
+          let c = ap length way.self-centroids-is in
+          let b = ap length (way.self-buffer-is ∙ way.flush_into.ensures.value.0) in
+          (omega (c, way.flush_into.ensures.value.1), rw b (omega))
+      | inr way ↦
+          let b = ap length (way.self-buffer-is ∙ known.push.ensures.value) in
+          let l = known.len.ensures.value ∙ ap length known.push.ensures.value in
+          (grind (b, lengths), grind (b, l, way.if-len-buffer_limit.is, known.buffer_limit.ensures.value, lengths))
+      ] in
+    let empty : eqb (length centroids + length buffer) 0 ≡ false = positive-eqb _ sizes.0 in
+    record {
+      sized = old.sized;
+      pending = sizes.1;
+      extrema = (sym empty, sym empty);
+      counted =
+        subst (λ e. Counted e known.add-count.result) (sym empty)
+          (counted-push _ _ _ old.counted known.add-count.ensures.value known.add-count.range.0);
+      weighed =
+        elim known.if-len-buffer_limit.branch [
+        | inl way ↦ subst (λ l. All l (λ c. heavy c.weight)) (sym way.self-centroids-is) way.flush_into.ensures.weighed
+        | inr way ↦ subst (λ l. All l (λ c. heavy c.weight)) (sym way.self-centroids-is) old.weighed
+        ];
+    }
+
+pub digest-impl-TDigest-push-returns-clause-exact : needs.digest-impl-TDigest-push-returns-clause-exact-goal
+digest-impl-TDigest-push-returns-clause-exact known n small whole =
+    let next : N.suc n ≡ n + 1 = omega in
+    ap (λ d. d.count) known.end-self
+    ∙ count-exact n _ _ (omega) whole known.add-count.ensures.value ∙ ap float next
+
+pub digest-impl-TDigest-merge_flushed-invariant_of-result :
+    needs.digest-impl-TDigest-merge_flushed-invariant_of-result-goal
+digest-impl-TDigest-merge_flushed-invariant_of-result known =
+    let old = known.ranges.self-invariant in
+    let centroids = known.compress_sorted-centroids.result.0 in
+    let none_left : length known.new.result ≡ 0 = ap length known.new.ensures.value in
+    let empty : eqb (length centroids + length known.new.result) 0 ≡ false =
+      positive-eqb _ (omega (known.compress_sorted-centroids.ensures.value, none_left)) in
+    let somes : (is_none known.if-count-gt0.value-field-0 ≡ false) × (is_none known.if-count-gt0.value-field-1 ≡ false) =
+      elim known.if-count-gt0.branch [
+      | inl way ↦ (ap is_none way.value-field-0-is, ap is_none way.value-field-1-is)
+      | inr way ↦ (ap is_none way.value-field-0-is, ap is_none way.value-field-1-is)
+      ] in
+    let y_positive : lt positive_zero known.of_count.result ≡ true =
+      sym (lt-canonicalize known.of_count.result) ∙ ap (lt positive_zero) known.of_count.ensures.value
+        ∙ float-positive known.len-n.result (omega (known.if-n-eq0.is)) in
+    record {
+      sized = old.sized;
+      pending = grind only (none_left);
+      extrema = (somes.0 ∙ sym empty, somes.1 ∙ sym empty);
+      counted =
+        subst (λ e. Counted e known.add-count.result) (sym empty)
+          (counted-add _ _ _ _ old.counted y_positive known.of_count.range.0 known.add-count.ensures.value
+            known.add-count.range.0);
+      weighed = known.compress_sorted-centroids.ensures.weighed;
+    }
+
+pub digest-impl-TDigest-merge_unsorted-returns-clause-extrema :
+    needs.digest-impl-TDigest-merge_unsorted-returns-clause-extrema-goal
+digest-impl-TDigest-merge_unsorted-returns-clause-extrema known some =
+    let sorted = known.borrow-sort_values.new in
+    let same = known.sort_values.ensures.value in
+    let first = has_some sorted 0 (omega (same, some)) in
+    let last = has_some sorted (length sorted - 1) (omega (same, some)) in
+    (ap is_none (known.merge_sorted.ensures.min first.0 first.1),
+      ap is_none (known.merge_sorted.ensures.max last.0 last.1))

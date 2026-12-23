@@ -1,0 +1,140 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What the contracts of the digest say. A float is a `Float` of Rattle's model of IEEE 754, and each operation is
+-- rounded once to binary64, as the processor does it. A NaN's bits are forgotten: `canonicalize` makes every NaN the
+-- same one, and an operation doesn't look at them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, ◌||◌, Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, max, min, true, ◌∷◌, ◌≡◌, ◌++◌, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleIeee.Arithmetic use add, mul
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Bits use of_bits
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64, canonicalize, fin, inf, is_nan
+from RattleIntegers.Integer use pos
+from Rattle.core.specs.Numbers.F64.Plain use greatest, least
+from RattleSep.Proofs.Ieee.Class use fits
+from native.List use get_elem?
+from RattleTriples.Tests use T
+
+-- ---- Floats
+
+-- The float of a whole number, rounded to the nearest.
+abbrev pub float : ℕ → Float
+float n = of_int binary64 (pos n)
+
+-- +0, the start of a count.
+abbrev pub positive_zero : Float
+positive_zero = of_bits binary64 0
+
+-- 1, which `push` adds to the count.
+abbrev pub one : Float
+one = of_bits binary64 4607182418800017408
+
+abbrev pub infinity : Float
+infinity = inf false
+
+-- `x + y`, rounded once.
+abbrev pub sum : Float → Float → Float
+sum x y = add binary64 x y
+
+-- What a digest's count is: ±0 when it holds no value, and otherwise above +0 (and a float of the format, as every
+-- `f64` is).
+abbrev pub Counted : Bool → Float → Type 0
+Counted true c = eq positive_zero c ≡ true
+Counted false c = (lt positive_zero c ≡ true) × T (fits binary64 c)
+
+-- `x * y`, rounded once.
+abbrev pub product : Float → Float → Float
+product x y = mul binary64 x y
+
+-- `f64::clamp(x, 0.0, 1.0)` of a number.
+abbrev pub clamp_unit : Float → Float
+clamp_unit x = cond (lt x positive_zero) positive_zero (cond (lt one x) one x)
+
+-- ---- The least and the greatest value
+
+-- What `push` makes of the least value so far and a new value: `f64::min`, which passes over a NaN.
+abbrev pub least_with : Option Float → Float → Float
+least_with None v = v
+least_with (Some m) v = least m v
+
+abbrev pub greatest_with : Option Float → Float → Float
+greatest_with None v = v
+greatest_with (Some m) v = greatest m v
+
+abbrev pub is_none : Option Float → Bool
+is_none None = true
+is_none (Some _) = false
+
+-- ---- What a run of `push` gives
+
+-- The count after one push for each of the values.
+abbrev pub counted : Float → List Float → Float
+counted c [] = c
+counted c (v ∷ vs) = counted (sum c one) vs
+
+-- The sum after them, in order.
+abbrev pub summed : Float → List Float → Float
+summed s [] = s
+summed s (v ∷ vs) = summed (sum s v) vs
+
+-- The least value after them.
+abbrev pub least_of : Option Float → List Float → Option Float
+least_of m [] = m
+least_of m (v ∷ vs) = least_of (Some (least_with m v)) vs
+
+abbrev pub greatest_of : Option Float → List Float → Option Float
+greatest_of m [] = m
+greatest_of m (v ∷ vs) = greatest_of (Some (greatest_with m v)) vs
+
+-- ---- What a merge of digests gives
+
+-- The count: the counts above +0 added in order to +0, as `merge_digests` takes only the digests that hold values.
+abbrev pub merged_count : Float → List Float → Float
+merged_count c [] = c
+merged_count c (x ∷ xs) = cond (lt positive_zero x) (merged_count (sum c x) xs) (merged_count c xs)
+
+-- The least value: `f64::min` of the least values that are there.
+abbrev pub merged_least : Option Float → List (Option Float) → Option Float
+merged_least m [] = m
+merged_least m (None ∷ xs) = merged_least m xs
+merged_least m (Some x ∷ xs) = merged_least (Some (least_with m x)) xs
+
+abbrev pub merged_greatest : Option Float → List (Option Float) → Option Float
+merged_greatest m [] = m
+merged_greatest m (None ∷ xs) = merged_greatest m xs
+merged_greatest m (Some x ∷ xs) = merged_greatest (Some (greatest_with m x)) xs
+
+-- Each item of the list has the property.
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each {A} P xs = (j : ℕ) (x : A) → get_elem? xs j ≡ Some x → P x
+
+-- Each item of the list has the property, by recursion on the list.
+abbrev pub All : {A : Type 0} → List A → (A → Type 0) → Type 0
+All {A} [] P = ⊤
+All {A} (x ∷ xs) P = P x × All xs P
+
+-- A weight above +0: finite or +∞.
+abbrev pub heavy : Float → Type 0
+heavy w = lt positive_zero w ≡ true
+
+-- What a digest that holds no value has: no count above +0, and no least or greatest value.
+abbrev pub IsQuiet : Float → Option Float → Option Float → Type 0
+IsQuiet c m n = (lt positive_zero c ≡ false) × (m ≡ None) × (n ≡ None)
+
+-- ---- Sizes
+
+-- How many values the buffer holds before it is compressed: `5 * max_size`, saturated at 2^64 - 1, and at least 1.
+abbrev pub buffer_limit : ℕ → ℕ
+buffer_limit m = max 1 (min (5 * m) (2 ^ 64 - 1))
+
+-- What the greedy pass of `compress_centroids` keeps while `max_size` is below 2^53: `n` buckets are done, the next
+-- one is bucket `n + 1`, its counter `k_limit` is the float of `n + 2`, and its limit is infinite once `n + 1` is
+-- `max_size`.
+abbrev pub Bounded : ℕ → ℕ → Float → Float → Type 0
+Bounded max_size n k_limit limit =
+    max_size < 2 ^ 53
+      → (n + 1 ≤ max_size) × (k_limit ≡ float (n + 2))
+        × (le (float max_size) (float (n + 1)) ≡ true → limit ≡ infinity)

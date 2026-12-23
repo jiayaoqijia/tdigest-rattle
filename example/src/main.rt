@@ -1,0 +1,49 @@
+// Copyright 2026 The tdigest-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The quantiles of a stream of latencies, from a digest of 100 centroids, and a proof that a digest that holds a value
+//! answers every quantile.
+
+#![targets("x86_64-linux")]
+
+ghost { from Rattle.tdigest.specs use is_none };
+
+use tdigest::TDigest;
+
+/// The median of a digest after one more value: never `None`, since the digest then holds a value.
+pub fn median_after(digest: &mut TDigest, value: f64) -> Option<f64>
+    ensures { is_none result ≡ false }
+{
+    digest.push(value);
+    digest.estimate_quantile(0.5)
+}
+
+#[unconfined]
+fn main() {
+    let mut digest = TDigest::new_with_size(100);
+    // 100000 latencies from 1 to 100000 microseconds, in a scrambled order.
+    let mut i: u64 = 0;
+    while i < 100000 {
+        let x = (i * 7919) % 100000 + 1;
+        digest.push(x as f64);
+        i += 1;
+    }
+    digest.flush();
+    let p50 = match digest.estimate_quantile(0.5) {
+        Some(v) => v,
+        None => 0.0,
+    };
+    let p99 = match digest.estimate_quantile(0.99) {
+        Some(v) => v,
+        None => 0.0,
+    };
+    assert!(p50 > 49000.0 && p50 < 51000.0);
+    assert!(p99 > 98500.0 && p99 < 99500.0);
+    println!("{} values in {} centroids", digest.count(), digest.centroids().len());
+    println!("p50 {:.1} us, p99 {:.1} us", p50, p99);
+    let mut other = TDigest::new_with_size(100);
+    match median_after(&mut other, 42.0) {
+        Some(v) => println!("the median of one value, 42: {}", v),
+        None => println!("no median"),
+    }
+}

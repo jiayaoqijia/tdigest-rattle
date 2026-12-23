@@ -1,0 +1,18 @@
+// Copyright 2026 The tdigest-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Derived from the Rust crate tdigest 1.1.1 by Paul Meng, under the Apache License 2.0 (see licenses/tdigest).
+
+//! The t-digest of Ted Dunning: estimates of quantiles and ranks of a stream of floats, from a few hundred centroids.
+//!
+//! It does what `TDigest` of the Rust crate `tdigest` does, with the same floats, step by step.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod compress;
+mod digest;
+mod floats;
+mod query;
+
+pub use digest::{Centroid, TDigest};

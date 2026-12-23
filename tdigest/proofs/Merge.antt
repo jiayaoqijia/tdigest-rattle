@@ -1,0 +1,326 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- `merge_digests`: the count, the least and the greatest value of the result, from those of the digests.
+from RattleGenerated.Prelude use ThisTarget
+mod Merge {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.tdigest.crate.needs {𝓁} as needs
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.tdigest.contracts use digest-TDigest-Value, digest-TDigest-invariant-as-written
+from Rattle.core.specs.Traits.Iterator use YieldsFirstRef
+from RattleOwnership.References use RefValue
+from std.Option use none, some
+from Rattle.tdigest.crate.proofs.Floats {𝓁} use
+    canonicalize-positive, counted-add, counted-le, counted-split, positive-add, zero-not-positive
+from Rattle.core.specs.Numbers.F64.Plain use greatest, least
+from Rattle.tdigest.crate.proofs.Lists use all-append
+from Rattle.tdigest.specs use
+    All, heavy,
+    Counted, Each, IsQuiet, greatest_with, is_none, least_with, merged_count, merged_greatest, merged_least,
+    positive_zero, sum
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from RattleIeee.Compare use lt
+from RattleIeee.Float use Float
+from native.List use get_elem?, lengths, replicate, set
+from std.Bool use false≢true
+from std.List use map
+from std.Path use ap, refl, subst, sym, ◌∙◌
+from Prim.Native.Nat use suc, zero
+
+-- ---- Lists
+
+pub each-nil : {A : Type 0} (P : A → Type 0) → Each P []
+each-nil P j x h = absurd (grind only h)
+
+pub each-head : {A : Type 0} (P : A → Type 0) (x : A) (xs : List A) → Each P (x ∷ xs) → P x
+each-head P x xs all = all 0 x refl
+
+pub each-tail : {A : Type 0} (P : A → Type 0) (x : A) (xs : List A) → Each P (x ∷ xs) → Each P xs
+each-tail P x xs all j y h = all (suc j) y h
+
+pub each-cons : {A : Type 0} (P : A → Type 0) (x : A) (xs : List A) → P x → Each P xs → Each P (x ∷ xs)
+each-cons P x xs head rest zero y h = subst P (grind only h) head
+each-cons P x xs head rest (suc j) y h = rest j y h
+
+-- The items of a list below an index are all its items, once the index reaches its length.
+pub each-below : {A : Type 0} (P : A → Type 0) (xs : List A) (i : ℕ) → length xs ≤ i
+    → ((j : ℕ) (x : A) → j < i → get_elem? xs j ≡ Some x → P x) → Each P xs
+each-below P xs i reached below j x h = below j x (omega (at_bound xs j h, reached)) h
+
+-- Writing one item that agrees under `f` leaves the map alone.
+pub set-keeps-map : {A B : Type 0} (f : A → B) (l : List A) (i : ℕ) (a b : A)
+    → get_elem? l i ≡ Some b → f a ≡ f b → map f (set l i a) ≡ map f l
+set-keeps-map f [] i a b h e = absurd (grind only h)
+set-keeps-map f (x ∷ xs) zero a b h e =
+    let same : b ≡ x = grind only h in
+    ap (λ y. y ∷ map f xs) (e ∙ ap f same)
+set-keeps-map f (x ∷ xs) (suc i) a b h e = ap (λ ys. f x ∷ ys) (set-keeps-map f xs i a b h e)
+
+-- ---- Digests
+
+abbrev Quiet : digest-TDigest-Value → Type 0
+Quiet d = IsQuiet d.count d.min d.max
+
+-- Digests that hold no value add nothing to a merge.
+pub quiet-count : (xs : List digest-TDigest-Value) (c : Float) → Each Quiet xs
+    → merged_count c (map (λ d. d.count) xs) ≡ c
+quiet-count [] c _ = refl
+quiet-count (x ∷ xs) c all =
+    rw ((each-head Quiet x xs all).0) (quiet-count xs c (each-tail Quiet x xs all))
+
+pub quiet-least : (xs : List digest-TDigest-Value) (m : Option Float) → Each Quiet xs
+    → merged_least m (map (λ d. d.min) xs) ≡ m
+quiet-least [] m _ = refl
+quiet-least (x ∷ xs) m all =
+    rw ((each-head Quiet x xs all).1) (quiet-least xs m (each-tail Quiet x xs all))
+
+pub quiet-greatest : (xs : List digest-TDigest-Value) (m : Option Float) → Each Quiet xs
+    → merged_greatest m (map (λ d. d.max) xs) ≡ m
+quiet-greatest [] m _ = refl
+quiet-greatest (x ∷ xs) m all =
+    rw ((each-head Quiet x xs all).2) (quiet-greatest xs m (each-tail Quiet x xs all))
+
+pub not-true : (b : Bool) → (b ≡ true → ⊥) → b ≡ false
+not-true true never = absurd (never refl)
+not-true false _ = refl
+
+pub none-of : (m : Option Float) → is_none m ≡ true → m ≡ None
+none-of None _ = refl
+none-of (Some _) h = absurd (false≢true h)
+
+pub some-of : (m : Option Float) → is_none m ≡ false → (x : Float) × (m ≡ Some x)
+some-of None h = absurd (false≢true (sym h))
+some-of (Some x) _ = (x, refl)
+
+-- A flushed digest without centroids holds no value.
+pub quiet-of-empty : (d : digest-TDigest-Value) → digest-TDigest-invariant-as-written {𝓁} d → d.buffer ≡ []
+    → length d.centroids ≡ 0 → Quiet d
+quiet-of-empty d inv flushed no_centroids =
+    let empty : eqb (length d.centroids + length d.buffer) 0 ≡ true = grind (no_centroids, ap length flushed, lengths) in
+    let zero : Counted true d.count = subst (λ b. Counted b d.count) empty inv.counted in
+    (not-true _ (zero-not-positive d.count zero),
+      none-of _ (inv.extrema.0 ∙ empty),
+      none-of _ (inv.extrema.1 ∙ empty))
+
+-- What a digest above +0 has.
+pub positive-digest : (d : digest-TDigest-Value) → digest-TDigest-invariant-as-written {𝓁} d
+    → lt positive_zero d.count ≡ true
+    → (is_none d.min ≡ false) × (is_none d.max ≡ false) × (eqb (length d.centroids + length d.buffer) 0 ≡ false)
+positive-digest d inv positive =
+    let empty = (counted-split _ _ inv.counted).0 positive in
+    (inv.extrema.0 ∙ empty, inv.extrema.1 ∙ empty, empty)
+
+-- And one that is not.
+pub silent-digest : (d : digest-TDigest-Value) → digest-TDigest-invariant-as-written {𝓁} d
+    → lt positive_zero d.count ≡ false → (d.min ≡ None) × (d.max ≡ None)
+silent-digest d inv silent =
+    let empty = (counted-split _ _ inv.counted).1 silent in
+    (none-of _ (inv.extrema.0 ∙ empty), none-of _ (inv.extrema.1 ∙ empty))
+
+-- What one turn of a `for` loop over a slice gives.
+pub yields-first : (before after : List digest-TDigest-Value) (x : RefValue digest-TDigest-Value)
+    (r : Option (RefValue digest-TDigest-Value)) → r ≡ some x → YieldsFirstRef before r after → before ≡ x.now ∷ after
+yields-first before after x r e h = subst (λ o. YieldsFirstRef before o after) e h
+
+pub yields-none : (before after : List digest-TDigest-Value) (r : Option (RefValue digest-TDigest-Value))
+    → r ≡ none → YieldsFirstRef before r after → before ≡ []
+yields-none before after r e h = (subst (λ o. YieldsFirstRef before o after) e h).0
+
+-- ---- The answers
+
+pub digest-impl-TDigest-merge_digests-loop-i-preserved : needs.digest-impl-TDigest-merge_digests-loop-i-preserved-goal
+digest-impl-TDigest-merge_digests-loop-i-preserved known =
+    let before = known.loop-i.invariant in
+    let old = known.loop-i.digests in
+    let i = known.loop-i.i in
+    let v = known.borrow-flush.new in
+    let new_is : known.borrow-deref_mut.new ≡ set old i v =
+      sym known.deref_mut.ensures.after ∙ known.end-value ∙ ap (λ l. set l i v) known.deref_mut.ensures.before in
+    let found : get_elem? old i ≡ Some known.element-value.value =
+      ap (λ l. get_elem? l i) (sym known.deref_mut.ensures.before) ∙ known.element-value.is in
+    let keeps = known.flush.ensures.keeps in
+    let below : i < length old = omega (known.loop-i-test.is, known.len.ensures.value) in
+    let same_length : length (set old i v) ≡ length old = grind (lengths) in
+    rw (new_is, known.i.is) (
+      omega (same_length, below),
+      same_length ∙ before.1,
+      set-keeps-map (λ d. d.count) old i v _ found keeps.0 ∙ before.2,
+      set-keeps-map (λ d. d.min) old i v _ found keeps.2 ∙ before.3,
+      set-keeps-map (λ d. d.max) old i v _ found keeps.3 ∙ before.4,
+      λ j d j_below h.
+        elim (same_or_not j i) [
+        | inl e ↦
+            let is_v : v ≡ d = grind only (h, e, at_set_same old i v below) in
+            subst (λ x. x.buffer ≡ []) is_v known.flush.ensures.empties
+        | inr ne ↦ before.5 j d (omega (j_below, ne)) (sym (at_set_other old i j v ne) ∙ h)
+        ])
+
+-- After the first loop, every digest is flushed.
+flushed-all : (xs : List digest-TDigest-Value) (i : ℕ) → length xs ≤ i
+    → ((j : ℕ) (d : digest-TDigest-Value) → j < i → get_elem? xs j ≡ Some d → d.buffer ≡ [])
+    → Each (λ d. d.buffer ≡ []) xs
+flushed-all xs i reached below = each-below (λ d. d.buffer ≡ []) xs i reached below
+
+pub digest-impl-TDigest-merge_digests-loop-digest-init : needs.digest-impl-TDigest-merge_digests-loop-digest-init-goal
+digest-impl-TDigest-merge_digests-loop-digest-init known =
+    let before = known.loop-i.invariant in
+    let all = flushed-all known.loop-i.digests known.loop-i.i (omega (known.loop-i-test.is, known.len.ensures.value)) before.5 in
+    rw (known.into_iter.ensures.value) (all, λ _ quiet. quiet)
+
+pub digest-impl-TDigest-merge_digests-loop-digest-preserved :
+    needs.digest-impl-TDigest-merge_digests-loop-digest-preserved-goal
+digest-impl-TDigest-merge_digests-loop-digest-preserved known =
+    let old = known.loop-digest.invariant in
+    let d = known.in-Some.field-0.now in
+    let rest = known.borrow-next.new in
+    let step = yields-first _ _ _ _ known.in-Some.is known.next.ensures.value.lower in
+    let flushed = subst (Each (λ x. x.buffer ≡ [])) step old.0 in
+    let bounds = known.saturating_add-n_centroids.ensures.bounds in
+    (each-tail _ d rest flushed,
+      λ zero quiet_rest.
+        let no_centroids : length d.centroids ≡ 0 = omega (zero, bounds, known.len-2.ensures.value) in
+        let quiet_d = quiet-of-empty d known.ranges-digest.digest-invariant (each-head _ d rest flushed) no_centroids in
+        old.1 (omega (zero, bounds)) (subst (Each Quiet) (sym step) (each-cons Quiet d rest quiet_d quiet_rest)))
+
+-- When no digest has a centroid, every digest holds no value: the merge is that of none.
+pub digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-count :
+    needs.digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-count-goal
+digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-count known =
+    let ended = yields-none _ _ _ known.in-None.is known.next.ensures.value.lower in
+    let quiet = known.loop-digest.invariant.1 known.if-n_centroids-eq0.is (subst (Each Quiet) (sym ended) (each-nil Quiet)) in
+    known.new_with_size.ensures.value.3
+    ∙ sym (quiet-count known.loop-i.digests positive_zero quiet)
+    ∙ ap (merged_count positive_zero) known.loop-i.invariant.2
+
+pub digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-min :
+    needs.digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-min-goal
+digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-min known =
+    let ended = yields-none _ _ _ known.in-None.is known.next.ensures.value.lower in
+    let quiet = known.loop-digest.invariant.1 known.if-n_centroids-eq0.is (subst (Each Quiet) (sym ended) (each-nil Quiet)) in
+    known.new_with_size.ensures.value.5
+    ∙ sym (quiet-least known.loop-i.digests None quiet)
+    ∙ ap (merged_least None) known.loop-i.invariant.3
+
+pub digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-max :
+    needs.digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-max-goal
+digest-impl-TDigest-merge_digests-returns-then-n_centroids-eq0-clause-max known =
+    let ended = yields-none _ _ _ known.in-None.is known.next.ensures.value.lower in
+    let quiet = known.loop-digest.invariant.1 known.if-n_centroids-eq0.is (subst (Each Quiet) (sym ended) (each-nil Quiet)) in
+    known.new_with_size.ensures.value.6
+    ∙ sym (quiet-greatest known.loop-i.digests None quiet)
+    ∙ ap (merged_greatest None) known.loop-i.invariant.4
+
+pub digest-impl-TDigest-merge_digests-loop-digest-2-init :
+    needs.digest-impl-TDigest-merge_digests-loop-digest-2-init-goal
+digest-impl-TDigest-merge_digests-loop-digest-2-init known =
+    let before = known.loop-i.invariant in
+    let all = flushed-all known.loop-i.digests known.loop-i.i (omega (known.loop-i-test.is, known.len.ensures.value)) before.5 in
+    rw (known.into_iter-2.ensures.value, known.with_capacity-centroids.ensures.value) (
+      refl,
+      refl,
+      λ h. absurd (false≢true (sym h)),
+      λ h. absurd (false≢true (sym h)),
+      λ _. refl,
+      all,
+      refl,
+      refl,
+      refl,
+      tt)
+
+-- The least value so far and the next one, as the second loop's two matches make it.
+pub least-step : (m : Option Float) (x v : Float)
+    → ((y : Float) → m ≡ Some y → v ≡ least y x) → (m ≡ None → v ≡ x) → v ≡ least_with m x
+least-step None x v _ none_case = none_case refl
+least-step (Some y) x v some_case _ = some_case y refl
+
+pub greatest-step : (m : Option Float) (x v : Float)
+    → ((y : Float) → m ≡ Some y → v ≡ greatest y x) → (m ≡ None → v ≡ x) → v ≡ greatest_with m x
+greatest-step None x v _ none_case = none_case refl
+greatest-step (Some y) x v some_case _ = some_case y refl
+
+pub digest-impl-TDigest-merge_digests-loop-digest-2-preserved :
+    needs.digest-impl-TDigest-merge_digests-loop-digest-2-preserved-goal
+digest-impl-TDigest-merge_digests-loop-digest-2-preserved known =
+    let old = known.loop-digest-2.invariant in
+    let d = known.in-Some-next.field-0.now in
+    let rest = known.borrow-next-2.new in
+    let inv = known.ranges-digest.digest-invariant in
+    let step = yields-first _ _ _ _ known.in-Some-next.is known.next-2.ensures.value.lower in
+    let flushed = subst (Each (λ x. x.buffer ≡ [])) step old.5 in
+    let count_was = old.6 ∙ ap (λ l. merged_count known.loop-digest-2.count (map (λ x. x.count) l)) step in
+    let least_was = old.7 ∙ ap (λ l. merged_least known.loop-digest-2.min (map (λ x. x.min) l)) step in
+    let greatest_was = old.8 ∙ ap (λ l. merged_greatest known.loop-digest-2.max (map (λ x. x.max) l)) step in
+    elim known.if-curr_count-gt0.branch [
+    | inl way ↦
+        let positive = way.if-curr_count-gt0.is in
+        let facts = positive-digest d inv positive in
+        let some_min = some-of d.min facts.0 in
+        let some_max = some-of d.max facts.1 in
+        let digest_min : way.match-min.digest_min ≡ some_min.0 =
+          elim way.match-min.branch [
+          | inl w ↦ w.digest_min-is ∙ grind only (w.in-Some-min.is, some_min.1)
+          | inr w ↦ absurd (grind only (w.in-None-min.is, some_min.1))
+          ] in
+        let digest_max : way.match-max.digest_max ≡ some_max.0 =
+          elim way.match-max.branch [
+          | inl w ↦ w.digest_max-is ∙ grind only (w.in-Some-max.is, some_max.1)
+          | inr w ↦ absurd (grind only (w.in-None-max.is, some_max.1))
+          ] in
+        let new_min : way.match-min-then-curr_count-gt0.value ≡ least_with known.loop-digest-2.min some_min.0 =
+          least-step _ _ _
+            (λ y e. elim way.match-min-then-curr_count-gt0.branch [
+              | inl w ↦ w.value-is ∙ w.min.ensures.value ∙ grind only (w.in-Some-min-2.is, e, digest_min)
+              | inr w ↦ absurd (grind only (w.in-None-min-2.is, e))
+              ])
+            (λ e. elim way.match-min-then-curr_count-gt0.branch [
+              | inl w ↦ absurd (grind only (w.in-Some-min-2.is, e))
+              | inr w ↦ w.value-is ∙ digest_min
+              ]) in
+        let counted : Counted false way.add-count.result =
+          counted-add _ _ _ _ old.1 positive known.ranges-digest.digest-count.0
+            way.add-count.ensures.value way.add-count.range.0 in
+        let count_is : way.add-count.result ≡ sum known.loop-digest-2.count d.count =
+          canonicalize-positive _ _
+            (positive-add _ _ (counted-le _ _ old.1) positive known.ranges-digest.digest-count.0)
+            way.add-count.ensures.value in
+        let new_max : way.match-max-then-curr_count-gt0.value ≡ greatest_with known.loop-digest-2.max some_max.0 =
+          greatest-step _ _ _
+            (λ y e. elim way.match-max-then-curr_count-gt0.branch [
+              | inl w ↦ w.value-is ∙ w.max.ensures.value ∙ grind only (w.in-Some-max-2.is, e, digest_max)
+              | inr w ↦ absurd (grind only (w.in-None-max-2.is, e))
+              ])
+            (λ e. elim way.match-max-then-curr_count-gt0.branch [
+              | inl w ↦ absurd (grind only (w.in-Some-max-2.is, e))
+              | inr w ↦ w.value-is ∙ digest_max
+              ]) in
+        let flushed_d : d.buffer ≡ [] = each-head _ d rest flushed in
+        let grown : length way.borrow-extend_from_copies.new ≡ length known.loop-digest-2.centroids + length d.centroids =
+          ap length way.extend_from_copies.ensures.value ∙ grind (lengths, way.deref.ensures.value) in
+        let appended : way.borrow-extend_from_copies.new ≡ known.loop-digest-2.centroids ++ d.centroids =
+          way.extend_from_copies.ensures.value ∙ ap (λ t. known.loop-digest-2.centroids ++ t) way.deref.ensures.value in
+        let grown_heavy : All way.borrow-extend_from_copies.new (λ c. heavy c.weight) =
+          subst (λ l. All l (λ c. heavy c.weight)) (sym appended)
+            (all-append (λ c. heavy c.weight) _ _ old.9 inv.weighed) in
+        rw (way.min-is, way.max-is, way.count-is, way.centroids-is) (
+          refl,
+          counted,
+          λ _. refl,
+          λ _. grind (grown, facts.2, ap length flushed_d, lengths),
+          λ h. absurd (false≢true h),
+          each-tail _ d rest flushed,
+          count_was ∙ rw (positive, count_is) refl,
+          least_was ∙ rw (some_min.1, new_min) refl,
+          greatest_was ∙ rw (some_max.1, new_max) refl,
+          grown_heavy)
+    | inr way ↦
+        let silent = silent-digest d inv way.if-curr_count-gt0.is in
+        rw (way.centroids-is, way.min-is, way.max-is, way.count-is) (
+          old.0, old.1, old.2, old.3, old.4,
+          each-tail _ d rest flushed,
+          count_was ∙ rw (way.if-curr_count-gt0.is) refl,
+          least_was ∙ rw (silent.0) refl,
+          greatest_was ∙ rw (silent.1) refl,
+          old.9)
+    ]

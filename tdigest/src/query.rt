@@ -1,0 +1,397 @@
+// Copyright 2026 The tdigest-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Derived from the Rust crate tdigest 1.1.1 by Paul Meng, under the Apache License 2.0 (see licenses/tdigest).
+
+//! The queries: quantiles, ranks and trimmed means. Each runs on a flushed copy while values are pending.
+
+use crate::digest::{Centroid, TDigest};
+use crate::floats;
+
+ghost { from RattleIeee.Compare use le };
+ghost { from RattleIeee.Float use is_nan };
+ghost { from native.List use replicate };
+ghost { from std.List use map };
+
+/// Below this many queries, `quantiles` calls `estimate_quantile` for each.
+const BULK_QUERY_THRESHOLD: usize = 16;
+
+impl TDigest {
+    /// The value at quantile `q`, from 0 to 1, or `None` if the digest is empty. From 1 on it is the greatest value,
+    /// and up to 0 the least.
+    pub fn estimate_quantile(&self, q: f64) -> Option<f64>
+        ensures none { specs.is_none result ≡ eqb (length self.now.centroids + length self.now.buffer) 0 }
+        ensures low { le q specs.positive_zero ≡ true → result ≡ self.now.min }
+        ensures high { (le q specs.positive_zero ≡ false) → le specs.one q ≡ true → result ≡ self.now.max }
+    {
+        if !self.buffer.is_empty() {
+            let copy = self.flushed_copy();
+            return copy.quantile_flushed(q);
+        }
+        self.quantile_flushed(q)
+    }
+
+    fn quantile_flushed(&self, q: f64) -> Option<f64>
+        requires { self.now.buffer ≡ [] }
+        ensures none { specs.is_none result ≡ eqb (length self.now.centroids) 0 }
+        ensures low { le q specs.positive_zero ≡ true → result ≡ self.now.min }
+        ensures high { (le q specs.positive_zero ≡ false) → le specs.one q ≡ true → result ≡ self.now.max }
+    {
+        if self.centroids.is_empty() {
+            return None;
+        }
+        if q <= 0.0 {
+            return self.min;
+        }
+        if q >= 1.0 {
+            return self.max;
+        }
+
+        let rank = floats::mul(q, self.count);
+
+        // The centroid whose interval of ranks holds `rank`, and where that interval starts.
+        let mut pos = 0;
+        let mut weight_before = self.count;
+        let mut k = self.centroids.len();
+        while k > 0 {
+            k -= 1;
+            weight_before = floats::sub(weight_before, self.centroids[k].weight);
+            if rank >= weight_before {
+                pos = k;
+                break;
+            }
+        }
+
+        let (lower, upper) = self.boundaries_of(pos);
+        Some(self.interpolate_quantile(pos, rank, weight_before, lower, upper))
+    }
+
+    /// The least value, which a digest with centroids has.
+    fn least(&self) -> f64 {
+        match self.min {
+            Some(value) => value,
+            None => 0.0,
+        }
+    }
+
+    /// The greatest value, which a digest with centroids has.
+    fn greatest(&self) -> f64 {
+        match self.max {
+            Some(value) => value,
+            None => 0.0,
+        }
+    }
+
+    /// Knot `j` of the monotone cubic, and its centroid's weight: the least value, the means, the greatest value.
+    fn knot(&self, j: usize) -> (f64, f64)
+        requires { j ≤ length self.now.centroids + 1 }
+    {
+        if j == 0 {
+            (self.least(), 0.0)
+        } else if j <= self.centroids.len() {
+            let centroid = self.centroids[j - 1];
+            (centroid.mean, centroid.weight)
+        } else {
+            (self.greatest(), 0.0)
+        }
+    }
+
+    /// The slope between knots `j` and `j + 1`, and the distance between them.
+    fn secant(&self, j: usize) -> (f64, f64)
+        requires { j ≤ length self.now.centroids }
+    {
+        let (left, left_weight) = self.knot(j);
+        let (right, right_weight) = self.knot(j + 1);
+        floats::secant(left, left_weight, right, right_weight)
+    }
+
+    /// Whether the boundary between centroids `i - 1` and `i` takes the slopes of the cubic, which is so unless one
+    /// of them is a single sample.
+    fn needs_slopes(&self, i: usize) -> bool
+        requires { (1 ≤ i) × (i < length self.now.centroids) }
+    {
+        !(self.centroids[i - 1].weight <= 1.0 || self.centroids[i].weight <= 1.0)
+    }
+
+    /// The value at the boundary between centroids `i - 1` and `i`, for `0 < i < len`. The slopes are used only
+    /// where `needs_slopes` holds.
+    fn inner_boundary(&self, i: usize, left_slope: f64, right_slope: f64) -> f64
+        requires { (1 ≤ i) × (i < length self.now.centroids) }
+    {
+        let left = self.centroids[i - 1];
+        let right = self.centroids[i];
+        let total = floats::add(left.weight, right.weight);
+        let t = floats::div(left.weight, total);
+        let value = if left.weight <= 1.0 || right.weight <= 1.0 {
+            floats::interpolate(left.mean, right.mean, t)
+        } else {
+            floats::hermite(left.mean, right.mean, total, t, left_slope, right_slope)
+        };
+        floats::clamp_to(value, left.mean, right.mean)
+    }
+
+    fn slope_at(&self, left: (f64, f64), right: (f64, f64)) -> f64 {
+        floats::slope_between(left.0, left.1, right.0, right.1)
+    }
+
+    /// The boundary values at both ends of centroid `pos`'s interval of ranks.
+    fn boundaries_of(&self, pos: usize) -> (f64, f64)
+        requires { pos < length self.now.centroids }
+    {
+        let len = self.centroids.len();
+        let left = self.secant(pos);
+        let right = self.secant(pos + 1);
+        let middle = self.slope_at(left, right);
+        let lower = if pos == 0 {
+            self.least()
+        } else if self.needs_slopes(pos) {
+            let outer = self.slope_at(self.secant(pos - 1), left);
+            self.inner_boundary(pos, outer, middle)
+        } else {
+            self.inner_boundary(pos, 0.0, 0.0)
+        };
+        let upper = if pos + 1 == len {
+            self.greatest()
+        } else if self.needs_slopes(pos + 1) {
+            let outer = self.slope_at(right, self.secant(pos + 2));
+            self.inner_boundary(pos + 1, middle, outer)
+        } else {
+            self.inner_boundary(pos + 1, 0.0, 0.0)
+        };
+        (lower, upper)
+    }
+
+    /// The estimate at `rank` in the interval of centroid `pos`, which starts at `weight_before` and has the boundary
+    /// values `lower` and `upper`.
+    fn interpolate_quantile(&self, pos: usize, rank: f64, weight_before: f64, lower: f64, upper: f64) -> f64
+        requires { pos < length self.now.centroids }
+    {
+        let centroid = self.centroids[pos];
+        let last = pos + 1 == self.centroids.len();
+        floats::interpolate_quantile(centroid.mean, centroid.weight, pos == 0, last, rank, weight_before, lower, upper)
+    }
+
+    /// Several quantiles at once, each the same as `estimate_quantile` gives.
+    pub fn quantiles(&self, qs: &[f64]) -> Vec<Option<f64>>
+        ensures length { length result ≡ length qs.now }
+        ensures none {
+            map specs.is_none result
+                ≡ replicate (length qs.now) (eqb (length self.now.centroids + length self.now.buffer) 0)
+        }
+    {
+        if !self.buffer.is_empty() {
+            let copy = self.flushed_copy();
+            return copy.quantiles_flushed(qs);
+        }
+        self.quantiles_flushed(qs)
+    }
+
+    fn quantiles_flushed(&self, qs: &[f64]) -> Vec<Option<f64>>
+        requires { self.now.buffer ≡ [] }
+        ensures length { length result ≡ length qs.now }
+        ensures none {
+            map specs.is_none result
+                ≡ replicate (length qs.now) (eqb (length self.now.centroids + length self.now.buffer) 0)
+        }
+    {
+        let mut out: Vec<Option<f64>> = Vec::with_capacity(qs.len());
+        if self.centroids.is_empty() {
+            let mut t = 0;
+            while t < qs.len() {
+                out.push(None);
+                t += 1;
+            }
+            return out;
+        }
+        if qs.len() < BULK_QUERY_THRESHOLD {
+            let mut t = 0;
+            while t < qs.len() {
+                out.push(self.quantile_flushed(qs[t]));
+                t += 1;
+            }
+            return out;
+        }
+
+        let len = self.centroids.len();
+        let mut starts: Vec<f64> = Vec::with_capacity(len);
+        let mut weight_before = self.count;
+        let mut k = len;
+        while k > 0 {
+            k -= 1;
+            weight_before = floats::sub(weight_before, self.centroids[k].weight);
+            starts.push(weight_before);
+        }
+        // `starts` was filled from the last centroid down.
+        starts.reverse();
+        let mut secants: Vec<(f64, f64)> = Vec::with_capacity(len + 1);
+        let mut j = 0;
+        while j <= len {
+            secants.push(self.secant(j));
+            j += 1;
+        }
+        let mut slopes: Vec<f64> = Vec::with_capacity(len + 1);
+        slopes.push(0.0);
+        let mut j = 1;
+        while j <= len {
+            slopes.push(self.slope_at(secants[j - 1], secants[j]));
+            j += 1;
+        }
+        let mut boundaries: Vec<f64> = Vec::with_capacity(len + 1);
+        boundaries.push(self.least());
+        let mut i = 1;
+        while i < len {
+            boundaries.push(self.inner_boundary(i, slopes[i], slopes[i + 1]));
+            i += 1;
+        }
+        boundaries.push(self.greatest());
+
+        let mut t = 0;
+        while t < qs.len() {
+            let q = qs[t];
+            if q <= 0.0 {
+                out.push(self.min);
+            } else if q >= 1.0 {
+                out.push(self.max);
+            } else {
+                let rank = floats::mul(q, self.count);
+                let pos = partition_point(&starts, rank).saturating_sub(1);
+                out.push(Some(self.interpolate_quantile(pos, rank, starts[pos], boundaries[pos], boundaries[pos + 1])));
+            }
+            t += 1;
+        }
+        out
+    }
+
+    /// The rank of `value`, from 0 to 1, or `None` if the digest is empty: interpolated between the centres of the
+    /// centroids.
+    pub fn estimate_rank(&self, value: f64) -> Option<f64>
+        ensures none { specs.is_none result ≡ eqb (length self.now.centroids + length self.now.buffer) 0 }
+    {
+        if !self.buffer.is_empty() {
+            let copy = self.flushed_copy();
+            return copy.rank_flushed(value);
+        }
+        self.rank_flushed(value)
+    }
+
+    fn rank_flushed(&self, value: f64) -> Option<f64>
+        ensures none { specs.is_none result ≡ eqb (length self.now.centroids) 0 }
+    {
+        if self.centroids.is_empty() {
+            return None;
+        }
+        let min = self.least();
+        let max = self.greatest();
+        if min == max {
+            return Some(if value >= max { 1.0 } else { 0.0 });
+        }
+        if value <= min {
+            return Some(0.0);
+        }
+        if value >= max {
+            return Some(1.0);
+        }
+
+        let first = self.centroids[0];
+        if value < first.mean {
+            return Some(floats::rank_below_first(value, min, first.mean, first.weight, self.count));
+        }
+
+        let len = self.centroids.len();
+        let mut weight_before = 0.0;
+        let mut i = 0;
+        while i + 1 < len {
+            let left = self.centroids[i];
+            let right = self.centroids[i + 1];
+            if value <= right.mean {
+                return Some(floats::rank_between(value, weight_before, left.mean, left.weight, right.mean, right.weight, self.count));
+            }
+            weight_before = floats::add(weight_before, left.weight);
+            i += 1;
+        }
+
+        let last = self.centroids[len - 1];
+        Some(floats::rank_above_last(value, last.mean, last.weight, max, self.count))
+    }
+
+    /// The mean of the values between quantiles `lo` and `hi`, which are clamped to `[0, 1]`. `None` if the digest is
+    /// empty, either bound is a NaN, or the interval is empty.
+    pub fn trimmed_mean(&self, lo: f64, hi: f64) -> Option<f64>
+        ensures refuses {
+            (eqb (length self.now.centroids + length self.now.buffer) 0 || is_nan lo || is_nan hi || le hi lo) ≡ true
+                → result ≡ None
+        }
+        ensures narrow {
+            le (specs.product (specs.clamp_unit hi) self.now.count) (specs.product (specs.clamp_unit lo) self.now.count)
+                ≡ true → result ≡ None
+        }
+    {
+        if !self.buffer.is_empty() {
+            let copy = self.flushed_copy();
+            return copy.trimmed_flushed(lo, hi);
+        }
+        self.trimmed_flushed(lo, hi)
+    }
+
+    fn trimmed_flushed(&self, lo: f64, hi: f64) -> Option<f64>
+        requires { self.now.buffer ≡ [] }
+        ensures refuses {
+            (eqb (length self.now.centroids + length self.now.buffer) 0 || is_nan lo || is_nan hi || le hi lo) ≡ true
+                → result ≡ None
+        }
+        ensures narrow {
+            le (specs.product (specs.clamp_unit hi) self.now.count) (specs.product (specs.clamp_unit lo) self.now.count)
+                ≡ true → result ≡ None
+        }
+    {
+        if self.centroids.is_empty() || lo.is_nan() || hi.is_nan() || lo >= hi {
+            return None;
+        }
+        let lower = floats::mul(floats::clamp_unit(lo), self.count);
+        let upper = floats::mul(floats::clamp_unit(hi), self.count);
+        if lower >= upper {
+            return None;
+        }
+
+        let mut cumulative = 0.0;
+        let mut average = Centroid::new(0.0, 0.0);
+        for centroid in &self.centroids {
+            let start = cumulative;
+            let end = floats::add(start, centroid.weight);
+            let overlap = floats::sub(end.min(upper), start.max(lower));
+            if overlap > 0.0 {
+                average.merge(centroid.mean, overlap);
+            }
+            cumulative = end;
+            if cumulative >= upper {
+                break;
+            }
+        }
+
+        if average.weight > 0.0 {
+            Some(average.mean)
+        } else {
+            None
+        }
+    }
+}
+
+/// The first index whose start is above `rank`, by the probes of `partition_point` of Rust's standard library.
+fn partition_point(starts: &[f64], rank: f64) -> usize
+    ensures { result ≤ length starts.now }
+{
+    let mut size = starts.len();
+    if size == 0 {
+        return 0;
+    }
+    let mut base = 0;
+    while size > 1 {
+        let half = size / 2;
+        let mid = base + half;
+        if starts[mid] <= rank {
+            base = mid;
+        }
+        size -= half;
+    }
+    if starts[base] <= rank { base + 1 } else { base }
+}

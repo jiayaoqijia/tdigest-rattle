@@ -1,0 +1,18 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Lists
+pub mod Floats
+pub mod Digest
+pub mod Merge
+pub mod Weights
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.tdigest.crate.proofs.Lists use replicate-snoc
+from std.List use map-append
+from Rattle.tdigest.crate.proofs.Floats use add-canonical-left
+
+pub ruleset default_tactic = (auto, map-append, replicate-snoc, add-canonical-left)

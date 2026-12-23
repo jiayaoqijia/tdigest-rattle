@@ -1,0 +1,166 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- What each loop keeps, and why it ends.
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use List, None, Some, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌^◌, ◌*◌, length
+from Rattle.tdigest.specs use Counted, Each, IsQuiet, is_none, merged_count, merged_greatest, merged_least, positive_zero
+from Rattle.tdigest.contracts use digest-TDigest-Value
+from RattleGenerated.Prelude use [], eqb, false, true
+from native.List use get_elem?, replicate
+from std.List use map
+from Rattle.tdigest.specs use All, heavy, counted, greatest_of, least_of, summed
+from RattleIeee.Float use canonicalize
+from Rattle.tdigest.specs use Bounded
+from Rattle.tdigest.crate.given use
+    digest-impl-TDigest-extend_values-given,
+    compress-compress_centroids-given, compress-compress_sorted-given, compress-fold_values-given,
+    compress-impl-Lane-finish-given, compress-split_point-given, digest-impl-TDigest-merge_digests-given,
+    query-impl-TDigest-quantile_flushed-given, query-impl-TDigest-quantiles_flushed-given,
+    query-impl-TDigest-rank_flushed-given, query-partition_point-given
+
+abbrev pub digest-impl-TDigest-merge_digests {𝓁} : digest-impl-TDigest-merge_digests-given {𝓁, _}
+digest-impl-TDigest-merge_digests = record {
+  loop-i = λ now.
+      (now.i ≤ length now.digests) × (length now.digests ≡ length now.args.digests)
+      × (map (λ d. d.count) now.digests ≡ map (λ d. d.count) now.args.digests)
+      × (map (λ d. d.min) now.digests ≡ map (λ d. d.min) now.args.digests)
+      × (map (λ d. d.max) now.digests ≡ map (λ d. d.max) now.args.digests)
+      × ((j : ℕ) (d : digest-TDigest-Value) → j < now.i → get_elem? now.digests j ≡ Some d → d.buffer ≡ []);
+  loop-i-measure = λ now. length now.digests - now.i;
+  loop-digest = λ now.
+      Each (λ d. d.buffer ≡ []) now.digest-iterator
+      × (now.n_centroids ≡ 0 → Each (λ d. IsQuiet d.count d.min d.max) now.digest-iterator
+          → Each (λ d. IsQuiet d.count d.min d.max) now.digests);
+  loop-digest-2 = λ now.
+      (is_none now.min ≡ is_none now.max) × Counted (is_none now.min) now.count
+      × (eqb (length now.centroids) 0 ≡ false → is_none now.min ≡ false)
+      × (is_none now.min ≡ false → eqb (length now.centroids) 0 ≡ false)
+      × (is_none now.min ≡ true → now.count ≡ positive_zero)
+      × Each (λ d. d.buffer ≡ []) now.digest-iterator
+      × (merged_count positive_zero (map (λ d. d.count) now.digests)
+          ≡ merged_count now.count (map (λ d. d.count) now.digest-iterator))
+      × (merged_least None (map (λ d. d.min) now.digests) ≡ merged_least now.min (map (λ d. d.min) now.digest-iterator))
+      × (merged_greatest None (map (λ d. d.max) now.digests)
+          ≡ merged_greatest now.max (map (λ d. d.max) now.digest-iterator))
+      × All now.centroids (λ c. heavy c.weight);
+}
+
+abbrev pub digest-impl-TDigest-extend_values {𝓁} : digest-impl-TDigest-extend_values-given {𝓁, _}
+digest-impl-TDigest-extend_values = record {
+  loop-value = λ now.
+      (counted (canonicalize now.self.old.count) now.value-iterator
+          ≡ counted (canonicalize now.args.self.old.count) now.values.now)
+      × (summed (canonicalize now.self.old.sum) now.value-iterator
+          ≡ summed (canonicalize now.args.self.old.sum) now.values.now)
+      × (least_of now.self.old.min now.value-iterator ≡ least_of now.args.self.old.min now.values.now)
+      × (greatest_of now.self.old.max now.value-iterator ≡ greatest_of now.args.self.old.max now.values.now)
+      × (now.self.old.max_size ≡ now.args.self.old.max_size);
+}
+
+abbrev pub compress-compress_sorted {𝓁} : compress-compress_sorted-given {𝓁, _}
+compress-compress_sorted = record {
+  loop-c = λ now. (now.c ≤ length now.centroids.now) × (now.next_value ≤ length now.sorted_values.now)
+      × All now.compressed (λ c. heavy c.weight);
+  loop-c-measure = λ now. length now.centroids - now.c;
+  loop-next_value = λ now. (now.c < length now.centroids.now) × (now.next_value ≤ length now.sorted_values.now)
+      × All now.compressed (λ c. heavy c.weight);
+  loop-next_value-measure = λ now. length now.sorted_values - now.next_value;
+}
+
+abbrev pub compress-compress_centroids {𝓁} : compress-compress_centroids-given {𝓁, _}
+compress-compress_centroids = record {
+  loop-i = λ now. (now.i ≤ length now.centroids.now) × All now.compressed (λ c. heavy c.weight)
+      × heavy now.greedy.weight_so_far × Bounded now.max_size (length now.compressed) now.greedy.k_limit now.greedy.limit;
+  loop-i-measure = λ now. length now.centroids - now.i;
+}
+
+abbrev pub compress-impl-Lane-finish {𝓁} : compress-impl-Lane-finish-given {𝓁, _}
+compress-impl-Lane-finish = record {
+  buckets = λ now.
+      (now.self.old.end ≡ now.args.self.old.end) × (now.self.old.end ≤ length now.values.now)
+      × (now.summed.old + (now.self.old.end - now.self.old.pos)
+          ≤ now.args.summed.old + (now.args.self.old.end - now.args.self.old.pos))
+      × (now.args.summed.old + (now.args.self.old.end - now.args.self.old.pos) ≤ length now.values.now)
+      × All now.compressed.old (λ c. heavy c.weight);
+  buckets-measure = λ now. now.self.end - now.self.pos;
+  loop-j = λ now.
+      (now.j ≤ now.steps) × (now.steps ≡ now.self.old.remaining)
+      × (now.self.old.end ≡ now.args.self.old.end) × (now.self.old.end ≤ length now.values.now)
+      × (now.summed.old + (now.self.old.end - now.self.old.pos)
+          ≤ now.args.summed.old + (now.args.self.old.end - now.args.self.old.pos))
+      × (now.args.summed.old + (now.args.self.old.end - now.args.self.old.pos) ≤ length now.values.now)
+      × All now.compressed.old (λ c. heavy c.weight) × heavy now.self.old.curr.weight;
+  loop-j-measure = λ now. now.steps - now.j;
+}
+
+abbrev pub compress-fold_values {𝓁} : compress-fold_values-given {𝓁, _}
+compress-fold_values = record {
+  loop-value = λ now. All now.compressed.old (λ c. heavy c.weight);
+  pairs = λ now.
+      (now.first.end ≡ now.split) × (now.second.end ≡ length now.values.now) × (now.split < length now.values.now)
+      × (now.split + 1 ≤ now.second.pos) × (now.summed + now.split + 1 ≤ now.first.pos + now.second.pos)
+      × All now.compressed.old (λ c. heavy c.weight) × All now.second_compressed (λ c. heavy c.weight);
+  pairs-measure = λ now. (now.first.end - now.first.pos) + (now.second.end - now.second.pos);
+  loop-j = λ now.
+      (now.j ≤ now.steps) × (now.steps ≤ now.first.remaining) × (now.steps ≤ now.second.remaining)
+      × (now.first.end ≡ now.split) × (now.second.end ≡ length now.values.now) × (now.split < length now.values.now)
+      × (now.split + 1 ≤ now.second.pos) × (now.summed + now.split + 1 ≤ now.first.pos + now.second.pos)
+      × All now.compressed.old (λ c. heavy c.weight) × All now.second_compressed (λ c. heavy c.weight)
+      × heavy now.first.curr.weight × heavy now.second.curr.weight;
+  loop-j-measure = λ now. now.steps - now.j;
+  loop-k = λ now. (now.k ≤ length now.values.now) × All now.compressed.old (λ c. heavy c.weight)
+      × All now.second_compressed (λ c. heavy c.weight) × heavy now.first.curr.weight;
+  loop-k-measure = λ now. length now.values - now.k;
+}
+
+abbrev pub compress-split_point {𝓁} : compress-split_point-given {𝓁, _}
+compress-split_point = record {
+  loop-start = λ now.
+      (now.start ≤ now.n) × (now.middle < now.n) × (now.weight + now.n < 2 ^ 53)
+      × ((s : _) → now.split ≡ Some s → (s.0 < now.n) × (s.2 ≡ s.1 + s.0 + 1) × (s.1 ≡ now.weight));
+  loop-start-measure = λ now. now.n - now.start;
+}
+
+abbrev pub query-impl-TDigest-quantile_flushed {𝓁} : query-impl-TDigest-quantile_flushed-given {𝓁, _}
+query-impl-TDigest-quantile_flushed = record {
+  loop-k = λ now. (now.k ≤ length now.self.now.centroids) × (now.pos < length now.self.now.centroids);
+  loop-k-measure = λ now. now.k;
+}
+
+abbrev pub query-impl-TDigest-quantiles_flushed {𝓁} : query-impl-TDigest-quantiles_flushed-given {𝓁, _}
+query-impl-TDigest-quantiles_flushed = record {
+  loop-t = λ now. (now.t ≤ length now.qs.now) × (length now.out ≡ now.t) × (map is_none now.out ≡ replicate now.t (eqb (length now.self.now.centroids + length now.self.now.buffer) 0));
+  loop-t-measure = λ now. length now.qs - now.t;
+  loop-t-then-len-lt16 = λ now. (now.t ≤ length now.qs.now) × (length now.out ≡ now.t) × (map is_none now.out ≡ replicate now.t (eqb (length now.self.now.centroids + length now.self.now.buffer) 0));
+  loop-t-then-len-lt16-measure = λ now. length now.qs - now.t;
+  loop-k = λ now. (now.k ≤ now.len) × (now.len ≡ length now.self.now.centroids)
+      × (length now.starts + now.k ≡ now.len);
+  loop-k-measure = λ now. now.k;
+  loop-j = λ now. (now.j ≤ now.len + 1) × (now.len ≡ length now.self.now.centroids) × (length now.starts ≡ now.len)
+      × (length now.secants ≡ now.j);
+  loop-j-measure = λ now. now.len + 1 - now.j;
+  loop-j-2 = λ now. (1 ≤ now.j) × (now.j ≤ now.len + 1) × (now.len ≡ length now.self.now.centroids)
+      × (length now.starts ≡ now.len) × (length now.secants ≡ now.len + 1) × (length now.slopes ≡ now.j);
+  loop-j-2-measure = λ now. now.len + 1 - now.j;
+  loop-i = λ now. (1 ≤ now.i) × (now.i ≤ now.len) × (now.len ≡ length now.self.now.centroids)
+      × (length now.starts ≡ now.len) × (length now.slopes ≡ now.len + 1) × (length now.boundaries ≡ now.i);
+  loop-i-measure = λ now. now.len - now.i;
+  loop-t-2-measure = λ now. length now.qs - now.t;
+  loop-t-2 = λ now. (now.t ≤ length now.qs.now) × (length now.out ≡ now.t) × (map is_none now.out ≡ replicate now.t (eqb (length now.self.now.centroids + length now.self.now.buffer) 0)) × (now.len ≡ length now.self.now.centroids) × (0 < now.len)
+      × (length now.starts ≡ now.len) × (length now.boundaries ≡ now.len + 1);
+}
+
+abbrev pub query-impl-TDigest-rank_flushed {𝓁} : query-impl-TDigest-rank_flushed-given {𝓁, _}
+query-impl-TDigest-rank_flushed = record {
+  loop-i = λ now. (now.i < now.len) × (now.len ≡ length now.self.now.centroids);
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub query-partition_point {𝓁} : query-partition_point-given {𝓁, _}
+query-partition_point = record {
+  loop-size = λ now. (1 ≤ now.size) × (now.base + now.size ≤ length now.starts.now);
+  loop-size-measure = λ now. now.size;
+}

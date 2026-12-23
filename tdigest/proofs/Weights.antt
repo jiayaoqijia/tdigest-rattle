@@ -1,0 +1,130 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Every centroid's weight stays above +0, through the compression and its two lanes.
+from RattleGenerated.Prelude use ThisTarget
+mod Weights {𝓁} ⦃this_target : ThisTarget⦄ where
+
+use Rattle.tdigest.crate.needs {𝓁} as needs
+from Rattle.tdigest.crate.proofs.Lists use all-append, all-at, all-moves, all-snoc
+from Rattle.tdigest.contracts use compress-Greedy-Value, digest-Centroid-Value
+from RattleIeee.Compare use le
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌, true
+from Rattle.tdigest.crate.proofs.Floats {𝓁} use count-exact, float-mono, heavy-add, le-infinity
+from Rattle.tdigest.specs use All, Bounded, float, heavy, infinity, one, sum
+from RattleIeee.Float use Float, canonicalize
+from RattleGenerated.Prelude use length, ◌≢◌, ◌⊎◌, ⊤
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use List, [], inl, inr, ◌++◌, ◌≡◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub digest-sort_centroids-returns-clause-weighed : needs.digest-sort_centroids-returns-clause-weighed-goal
+digest-sort_centroids-returns-clause-weighed known all =
+    let moves = known.sort_unstable_by_key.ensures.moves in
+    let before = known.deref_mut.ensures.before in
+    let after = known.deref_mut.ensures.after in
+    let start : All known.deref_mut.result.old (λ c. heavy c.weight) =
+      subst (λ l. All l (λ c. heavy c.weight)) (sym before) all in
+    subst (λ l. All l (λ c. heavy c.weight)) after (all-moves (λ c. heavy c.weight) moves start)
+
+
+abbrev H : digest-Centroid-Value → Type 0
+H c = heavy c.weight
+
+-- A list of heavy centroids, with one more heavy one at its end.
+pub heavy-snoc : (old new : List digest-Centroid-Value) (x : digest-Centroid-Value)
+    → new ≡ old ++ [ x ] → All old H → heavy x.weight → All new H
+heavy-snoc old new x e all last = subst (λ l. All l H) (sym e) (all-snoc H old x all last)
+
+pub compress-impl-Greedy-push-returns-clause-weighed : needs.compress-impl-Greedy-push-returns-clause-weighed-goal
+compress-impl-Greedy-push-returns-clause-weighed known =
+    elim known.if-weight_so_far-limit.branch [
+    | inl way ↦ subst (λ l. All l H) (sym way.end-compressed) known.requires.weighed
+    | inr way ↦ heavy-snoc _ _ _ way.push.ensures.value known.requires.weighed known.ranges.self-invariant.weighed
+    ]
+
+pub compress-compress_sorted-push-2-requires-clause-unnamed-1 :
+    needs.compress-compress_sorted-push-2-requires-clause-unnamed-1-goal
+compress-compress_sorted-push-2-requires-clause-unnamed-1 known =
+    all-at H _ _ _ known.requires.weighed known.element-centroids.is
+
+pub compress-compress_sorted-returns-clause-weighed : needs.compress-compress_sorted-returns-clause-weighed-goal
+compress-compress_sorted-returns-clause-weighed known =
+    known.sort_centroids.ensures.weighed
+      (heavy-snoc _ _ _ known.push-3.ensures.value known.fold_values.ensures.weighed known.ranges-returned-greedy.greedy-invariant.weighed)
+
+pub compress-compress_centroids-push-requires-clause-unnamed-1 :
+    needs.compress-compress_centroids-push-requires-clause-unnamed-1-goal
+compress-compress_centroids-push-requires-clause-unnamed-1 known =
+    all-at H _ _ _ known.requires.weighed known.element-centroids-2.is
+
+pub compress-compress_centroids-returns-clause-weighed : needs.compress-compress_centroids-returns-clause-weighed-goal
+compress-compress_centroids-returns-clause-weighed known =
+    known.sort_centroids.ensures.weighed
+      (heavy-snoc _ _ _ known.push-2.ensures.value known.loop-i.invariant.1 known.ranges-loop-i.greedy-invariant.weighed)
+
+pub compress-impl-Lane-next_bucket-returns-clause-weighed :
+    needs.compress-impl-Lane-next_bucket-returns-clause-weighed-goal
+compress-impl-Lane-next_bucket-returns-clause-weighed known =
+    heavy-snoc _ _ _ known.push.ensures.value known.requires.weighed known.ranges.self-invariant.weighed
+
+pub compress-fold_values-returns-clause-weighed : needs.compress-fold_values-returns-clause-weighed-goal
+compress-fold_values-returns-clause-weighed known =
+    let firsts = heavy-snoc _ _ _ known.push-2.ensures.value known.loop-k.invariant.1 known.loop-k.invariant.3 in
+    let seconds : All known.deref.result.now H = subst (λ l. All l H) (sym known.deref.ensures.value) known.loop-k.invariant.2 in
+    subst (λ l. All l H) (sym known.extend_from_copies.ensures.value) (all-append H _ _ firsts seconds)
+
+pub compress-impl-Greedy-push-returns-clause-weighs : needs.compress-impl-Greedy-push-returns-clause-weighs-goal
+compress-impl-Greedy-push-returns-clause-weighs known ha hb =
+    rw known.end-self (heavy-add _ _ _ known.ranges.next-weight.0 known.add-weight_so_far.ensures.value ha hb)
+
+-- One step of the greedy pass keeps `Bounded`: either the bucket absorbs the centroid, or it is done, which it can
+-- be only while its limit is finite, and then the counter moves on by one, exactly.
+pub bounded-step : {A : Type 0} (max_size : ℕ) (c c' : List A) (k k' limit limit' w : Float) → heavy w
+    → Bounded max_size (length c) k limit
+    → ((c' ≡ c) × (limit' ≡ limit) × (k' ≡ k))
+      ⊎ ((length c' ≡ length c + 1) × (heavy w → limit ≢ infinity)
+        × (le (float max_size) k ≡ true → limit' ≡ infinity) × (canonicalize k' ≡ sum k one))
+    → Bounded max_size (length c') k' limit'
+bounded-step max_size c c' k k' limit limit' w hw old (inl same) = rw (same.0, same.1, same.2) old
+bounded-step max_size c c' k k' limit limit' w hw old (inr done) = λ small.
+    let b = old small in
+    let cases : (max_size ≤ length c + 1) ⊎ (length c + 2 ≤ max_size) = omega in
+    elim cases [
+    | inl full ↦ absurd (done.1 hw (b.2 (float-mono max_size (length c + 1) full)))
+    | inr room ↦
+        let counter : k' ≡ float (suc (length c + 2)) =
+          count-exact (length c + 2) k k' (omega (room, small)) b.1 done.3 in
+        let next : suc (length c + 2) ≡ length c' + 2 = omega (done.0) in
+        let index : length c' + 1 ≡ length c + 2 = omega (done.0) in
+        (omega (done.0, room),
+          counter ∙ ap float next,
+          λ h. done.2 (subst (λ x. le (float max_size) x ≡ true) (sym b.1)
+            (subst (λ m. le (float max_size) (float m) ≡ true) index h)))
+    ]
+
+pub compress-compress_centroids-loop-i-init : needs.compress-compress_centroids-loop-i-init-goal
+compress-compress_centroids-loop-i-init known =
+    let e = known.with_capacity-compressed.ensures.value in
+    let g = known.new-greedy.ensures.value in
+    let first : heavy known.element-centroids.value.weight =
+      all-at H _ _ _ known.requires.weighed known.element-centroids.is in
+    (omega (known.requires.unnamed-1),
+      subst (λ l. All l H) (sym e) tt,
+      subst heavy (sym g.2) first,
+      subst (λ l. Bounded known.args.max_size (length l) known.new-greedy.result.k_limit known.new-greedy.result.limit)
+        (sym e) (λ small. (omega (known.requires.sized), g.0, g.1)))
+
+pub compress-compress_centroids-loop-i-preserved : needs.compress-compress_centroids-loop-i-preserved-goal
+compress-compress_centroids-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let next : heavy known.element-centroids-2.value.weight =
+      all-at H _ _ _ known.requires.weighed known.element-centroids-2.is in
+    let ens = known.push.ensures in
+    let hw = ens.weighs inv.2 next in
+    (omega (known.i.is, known.loop-i-test.is, known.len-2.ensures.value, inv.0),
+      ens.weighed,
+      hw,
+      bounded-step {A = digest-Centroid-Value} known.args.max_size known.loop-i.compressed known.borrow-push.new
+        known.loop-i.greedy.k_limit known.borrow-push-2.new.k_limit known.loop-i.greedy.limit known.borrow-push-2.new.limit
+        known.borrow-push-2.new.weight_so_far hw inv.3 ens.buckets)

@@ -1,0 +1,534 @@
+// Copyright 2026 The tdigest-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Derived from the Rust crate tdigest 1.1.1 by Paul Meng, under the Apache License 2.0 (see licenses/tdigest).
+
+//! The digest, its centroids, and the ways in: `push`, `flush`, the merges.
+
+use core::mem;
+
+ghost { from RattleIeee.Float use canonicalize };
+ghost { from RattleIeee.Compare use eq, lt };
+ghost { from RattleIeee.Float use Float };
+ghost { from native.List use get_elem? };
+ghost { from std.List use map };
+
+use crate::compress;
+use crate::floats;
+
+/// A cluster of samples: their mean and how many they are.
+#[derive(Clone, Copy)]
+pub struct Centroid {
+    pub(crate) mean: f64,
+    pub(crate) weight: f64,
+}
+
+impl Centroid {
+    /// A centroid with the given mean and weight.
+    pub fn new(mean: f64, weight: f64) -> Centroid
+        ensures { (result.mean ≡ mean) × (result.weight ≡ weight) }
+    {
+        Centroid { mean, weight }
+    }
+
+    /// The centroid's mean.
+    pub fn mean(&self) -> f64
+        ensures { result ≡ self.now.mean }
+    {
+        self.mean
+    }
+
+    /// The number of samples that the centroid stands for.
+    pub fn weight(&self) -> f64
+        ensures { result ≡ self.now.weight }
+    {
+        self.weight
+    }
+
+    /// Adds a weighted `sum` and `weight`, and gives the combined sum.
+    pub fn add(&mut self, sum: f64, weight: f64) -> f64 {
+        let (mean, new_weight, new_sum) = floats::centroid_add(self.mean, self.weight, sum, weight);
+        self.mean = mean;
+        self.weight = new_weight;
+        new_sum
+    }
+
+    /// Absorbs `weight` samples of mean `mean`.
+    pub(crate) fn merge(&mut self, mean: f64, weight: f64)
+        ensures { specs.heavy self.old.weight → specs.heavy weight → specs.heavy self.new.weight }
+    {
+        let (new_mean, new_weight) = floats::merge(self.mean, self.weight, mean, weight);
+        self.mean = new_mean;
+        self.weight = new_weight;
+    }
+}
+
+/// The digest. Values are buffered, and compressed into the centroids when the buffer fills. Queries and merges
+/// include the values still pending, as if `flush` had been called.
+pub struct TDigest {
+    pub(crate) centroids: Vec<Centroid>,
+    pub(crate) max_size: usize,
+    pub(crate) sum: f64,
+    pub(crate) count: f64,
+    pub(crate) max: Option<f64>,
+    pub(crate) min: Option<f64>,
+    pub(crate) buffer: Vec<f64>,
+
+    ghost sized: { 0 < max_size },
+    ghost pending: { length buffer < specs.buffer_limit max_size },
+    ghost extrema: {
+        (specs.is_none min ≡ eqb (length centroids + length buffer) 0)
+            × (specs.is_none max ≡ eqb (length centroids + length buffer) 0)
+    },
+    ghost counted: { specs.Counted (eqb (length centroids + length buffer) 0) count },
+    ghost weighed: { specs.All centroids (λ c. specs.heavy c.weight) },
+}
+
+impl Drop for TDigest {
+    fn drop(&mut self);
+}
+
+/// How many values the buffer holds at most: `5 * max_size`, saturated, and at least 1.
+pub(crate) fn buffer_limit(max_size: usize) -> usize
+    ensures { result ≡ specs.buffer_limit max_size }
+{
+    let limit = 5usize.saturating_mul(max_size);
+    if limit < 1 { 1 } else { limit }
+}
+
+/// The values in the order of `f64::total_cmp`.
+pub(crate) fn sort_values(values: &mut Vec<f64>)
+    ensures { length values.new ≡ length values.old }
+{
+    values.sort_unstable_by_key(|value: &f64| floats::order_key(*value));
+}
+
+/// The centroids by mean, and by weight where the means are equal, as `f64::total_cmp` orders them.
+pub(crate) fn sort_centroids(centroids: &mut Vec<Centroid>)
+    ensures { length centroids.new ≡ length centroids.old }
+    ensures weighed { specs.All centroids.old (λ c. specs.heavy c.weight) → specs.All centroids.new (λ c. specs.heavy c.weight) }
+{
+    centroids.sort_unstable_by_key(|c: &Centroid| (floats::order_key(c.mean), floats::order_key(c.weight)));
+}
+
+/// A copy of a list of centroids.
+pub(crate) fn copy_of(centroids: &[Centroid]) -> Vec<Centroid>
+    ensures { result ≡ centroids.now }
+{
+    let mut copy = Vec::with_capacity(centroids.len());
+    copy.extend_from_copies(centroids);
+    copy
+}
+
+/// `flush`, on the digest's parts: the sorted values of the buffer go into the centroids, and the buffer keeps its
+/// room.
+fn flush_into(centroids: &mut Vec<Centroid>, buffer: &mut Vec<f64>, max_size: usize, count: f64)
+    requires { 0 < length buffer.old }
+    requires weighed { specs.All centroids.old (λ c. specs.heavy c.weight) }
+    ensures { (buffer.new ≡ []) × (0 < length centroids.new) }
+    ensures weighed { specs.All centroids.new (λ c. specs.heavy c.weight) }
+{
+    let mut values = mem::take(buffer);
+    sort_values(&mut values);
+    let (compressed, _) = compress::compress_sorted(centroids, max_size, &values, count);
+    *centroids = compressed;
+    values.clear();
+    *buffer = values;
+}
+
+impl TDigest {
+    /// An empty digest that keeps at most `max_size` centroids.
+    pub fn new_with_size(max_size: usize) -> TDigest
+        requires { 0 < max_size }
+        ensures {
+            (result.centroids ≡ []) × (result.buffer ≡ []) × (result.max_size ≡ max_size)
+                × (result.count ≡ specs.positive_zero) × (result.sum ≡ specs.positive_zero)
+                × (result.min ≡ None) × (result.max ≡ None)
+        }
+    {
+        TDigest {
+            centroids: Vec::new(),
+            max_size,
+            sum: 0.0,
+            count: 0.0,
+            max: None,
+            min: None,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// A digest of existing centroids and the summary of the same samples. The centroids are sorted by mean, and
+    /// compressed again if there are more than `max_size`.
+    pub fn new(
+        mut centroids: Vec<Centroid>,
+        sum: f64,
+        count: f64,
+        max: Option<f64>,
+        min: Option<f64>,
+        max_size: usize,
+    ) -> TDigest
+        requires { 0 < max_size }
+        requires extrema {
+            (specs.is_none min ≡ eqb (length centroids) 0) × (specs.is_none max ≡ eqb (length centroids) 0)
+        }
+        requires counted { specs.Counted (eqb (length centroids) 0) count }
+        requires weighed { specs.All centroids (λ c. specs.heavy c.weight) }
+        ensures min { result.min ≡ min }
+        ensures max { result.max ≡ max }
+    {
+        sort_centroids(&mut centroids);
+        let n = centroids.len();
+        let digest = TDigest { centroids, max_size, sum, count, max, min, buffer: Vec::new() };
+        if n > max_size {
+            let mut all = Vec::new();
+            all.push(digest);
+            TDigest::merge_digests(all)
+        } else {
+            digest
+        }
+    }
+
+    /// The mean of all values, or `None` when the digest is empty.
+    pub fn mean(&self) -> Option<f64>
+        ensures { specs.is_none result ≡ eqb (length self.now.centroids + length self.now.buffer) 0 }
+    {
+        if self.count > 0.0 {
+            if self.sum.is_finite() {
+                Some(floats::div(self.sum, self.count))
+            } else {
+                let mut average = Centroid { mean: 0.0, weight: 0.0 };
+                for centroid in &self.centroids {
+                    average.merge(centroid.mean, centroid.weight);
+                }
+                for value in &self.buffer {
+                    average.merge(*value, 1.0);
+                }
+                Some(average.mean)
+            }
+        } else {
+            None
+        }
+    }
+
+    /// The sum of all values.
+    pub fn sum(&self) -> f64
+        ensures { result ≡ self.now.sum }
+    {
+        self.sum
+    }
+
+    /// The number of values, as a float.
+    pub fn count(&self) -> f64
+        ensures { result ≡ self.now.count }
+    {
+        self.count
+    }
+
+    /// The greatest value, or `None` when the digest is empty.
+    pub fn max(&self) -> Option<f64>
+        ensures { result ≡ self.now.max }
+    {
+        self.max
+    }
+
+    /// The least value, or `None` when the digest is empty.
+    pub fn min(&self) -> Option<f64>
+        ensures { result ≡ self.now.min }
+    {
+        self.min
+    }
+
+    /// Whether no value has been added.
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eq self.now.count specs.positive_zero }
+        ensures empty { result ≡ eqb (length self.now.centroids + length self.now.buffer) 0 }
+    {
+        self.count == 0.0
+    }
+
+    /// The largest number of centroids that the digest keeps.
+    pub fn max_size(&self) -> usize
+        ensures { result ≡ self.now.max_size }
+    {
+        self.max_size
+    }
+
+    /// The centroids, by mean. Call `flush` first: these don't include the values still pending.
+    pub fn centroids(&self) -> &[Centroid]
+        ensures { result.now ≡ self.now.centroids }
+    {
+        &self.centroids
+    }
+
+    /// Adds one value. When the buffer fills, it is compressed into the centroids.
+    pub fn push(&mut self, value: f64)
+        ensures count { canonicalize self.new.count ≡ specs.sum self.old.count specs.one }
+        ensures exact {
+            (n : ℕ) → n + 1 ≤ 2 ^ 53 → self.old.count ≡ specs.float n → self.new.count ≡ specs.float (n + 1)
+        }
+        ensures sum { canonicalize self.new.sum ≡ specs.sum self.old.sum value }
+        ensures min { self.new.min ≡ Some (specs.least_with self.old.min value) }
+        ensures max { self.new.max ≡ Some (specs.greatest_with self.old.max value) }
+        ensures size { self.new.max_size ≡ self.old.max_size }
+        ensures kept {
+            length self.old.buffer + 1 < specs.buffer_limit self.old.max_size
+                → (self.new.buffer ≡ self.old.buffer ++ [ value ]) × (self.new.centroids ≡ self.old.centroids)
+        }
+        ensures flushed { specs.buffer_limit self.old.max_size ≤ length self.old.buffer + 1 → self.new.buffer ≡ [] }
+    {
+        self.count = floats::add(self.count, 1.0);
+        self.sum = floats::add(self.sum, value);
+        self.min = Some(match self.min {
+            Some(current) => current.min(value),
+            None => value,
+        });
+        self.max = Some(match self.max {
+            Some(current) => current.max(value),
+            None => value,
+        });
+        if self.buffer.capacity() == 0 {
+            let initial = 5usize.saturating_mul(self.max_size).min(8_192);
+            self.buffer.reserve(initial);
+        }
+        self.buffer.push(value);
+        if self.buffer.len() >= buffer_limit(self.max_size) {
+            flush_into(&mut self.centroids, &mut self.buffer, self.max_size, self.count);
+        }
+    }
+
+    /// Adds the values one after the other, as `push` does.
+    pub fn extend_values(&mut self, values: &[f64])
+        ensures count { canonicalize self.new.count ≡ specs.counted (canonicalize self.old.count) values.now }
+        ensures sum { canonicalize self.new.sum ≡ specs.summed (canonicalize self.old.sum) values.now }
+        ensures min { self.new.min ≡ specs.least_of self.old.min values.now }
+        ensures max { self.new.max ≡ specs.greatest_of self.old.max values.now }
+        ensures size { self.new.max_size ≡ self.old.max_size }
+    {
+        for value in values {
+            self.push(*value);
+        }
+    }
+
+    /// Compresses the pending values into the centroids.
+    pub fn flush(&mut self)
+        ensures empties { self.new.buffer ≡ [] }
+        ensures keeps {
+            (self.new.count ≡ self.old.count) × (self.new.sum ≡ self.old.sum) × (self.new.min ≡ self.old.min)
+                × (self.new.max ≡ self.old.max) × (self.new.max_size ≡ self.old.max_size)
+        }
+        ensures idle { self.old.buffer ≡ [] → self.new ≡ self.old }
+        ensures empty {
+            eqb (length self.new.centroids) 0 ≡ eqb (length self.old.centroids + length self.old.buffer) 0
+        }
+    {
+        if self.buffer.is_empty() {
+            return;
+        }
+        flush_into(&mut self.centroids, &mut self.buffer, self.max_size, self.count);
+    }
+
+    /// A copy of the digest, with the same pending values.
+    pub(crate) fn copy(&self) -> TDigest
+        ensures {
+            (result.centroids ≡ self.now.centroids) × (result.buffer ≡ self.now.buffer)
+                × (result.count ≡ self.now.count) × (result.sum ≡ self.now.sum) × (result.min ≡ self.now.min)
+                × (result.max ≡ self.now.max) × (result.max_size ≡ self.now.max_size)
+        }
+    {
+        let mut buffer = Vec::with_capacity(self.buffer.len());
+        buffer.extend_from_copies(&self.buffer);
+        TDigest {
+            centroids: copy_of(&self.centroids),
+            max_size: self.max_size,
+            sum: self.sum,
+            count: self.count,
+            max: self.max,
+            min: self.min,
+            buffer,
+        }
+    }
+
+    /// What the digest is after `flush`.
+    pub(crate) fn flushed_copy(&self) -> TDigest
+        ensures {
+            (result.buffer ≡ []) × (result.count ≡ self.now.count) × (result.sum ≡ self.now.sum)
+                × (result.min ≡ self.now.min) × (result.max ≡ self.now.max) × (result.max_size ≡ self.now.max_size)
+                × (eqb (length result.centroids) 0 ≡ eqb (length self.now.centroids + length self.now.buffer) 0)
+        }
+    {
+        let mut copy = self.copy();
+        copy.flush();
+        copy
+    }
+
+    /// A new digest of these values, in any order, and those of this one.
+    pub fn merge_unsorted(&self, unsorted_values: Vec<f64>) -> TDigest
+        ensures nothing {
+            unsorted_values ≡ []
+                → (result.count ≡ self.now.count) × (result.min ≡ self.now.min) × (result.max ≡ self.now.max)
+        }
+        ensures count {
+            0 < length unsorted_values
+                → canonicalize result.count ≡ specs.sum self.now.count (specs.float (length unsorted_values))
+        }
+        ensures extrema {
+            0 < length unsorted_values → (specs.is_none result.min ≡ false) × (specs.is_none result.max ≡ false)
+        }
+        ensures size { result.max_size ≡ self.now.max_size }
+    {
+        let mut sorted_values = unsorted_values;
+        sort_values(&mut sorted_values);
+        self.merge_sorted(sorted_values)
+    }
+
+    /// A new digest of these values, in ascending order, and those of this one.
+    pub fn merge_sorted(&self, sorted_values: Vec<f64>) -> TDigest
+        ensures nothing {
+            sorted_values ≡ [] → (result.count ≡ self.now.count) × (result.min ≡ self.now.min) × (result.max ≡ self.now.max)
+        }
+        ensures count {
+            0 < length sorted_values
+                → canonicalize result.count ≡ specs.sum self.now.count (specs.float (length sorted_values))
+        }
+        ensures min {
+            (v : Float) → get_elem? sorted_values 0 ≡ Some v → result.min ≡ Some (specs.least_with self.now.min v)
+        }
+        ensures max {
+            (v : Float) → get_elem? sorted_values (length sorted_values - 1) ≡ Some v
+                → result.max ≡ Some (specs.greatest_with self.now.max v)
+        }
+        ensures size { result.max_size ≡ self.now.max_size }
+    {
+        if !self.buffer.is_empty() {
+            let copy = self.flushed_copy();
+            return copy.merge_flushed(sorted_values);
+        }
+        self.merge_flushed(sorted_values)
+    }
+
+    fn merge_flushed(&self, sorted_values: Vec<f64>) -> TDigest
+        requires { self.now.buffer ≡ [] }
+        ensures nothing {
+            sorted_values ≡ [] → (result.count ≡ self.now.count) × (result.min ≡ self.now.min) × (result.max ≡ self.now.max)
+        }
+        ensures count {
+            0 < length sorted_values
+                → canonicalize result.count ≡ specs.sum self.now.count (specs.float (length sorted_values))
+        }
+        ensures min {
+            (v : Float) → get_elem? sorted_values 0 ≡ Some v → result.min ≡ Some (specs.least_with self.now.min v)
+        }
+        ensures max {
+            (v : Float) → get_elem? sorted_values (length sorted_values - 1) ≡ Some v
+                → result.max ≡ Some (specs.greatest_with self.now.max v)
+        }
+        ensures size { result.max_size ≡ self.now.max_size }
+    {
+        let n = sorted_values.len();
+        if n == 0 {
+            return self.copy();
+        }
+        let maybe_min = sorted_values[0];
+        let maybe_max = sorted_values[n - 1];
+        let (min, max) = if self.count > 0.0 {
+            (
+                Some(match self.min {
+                    Some(current) => current.min(maybe_min),
+                    None => maybe_min,
+                }),
+                Some(match self.max {
+                    Some(current) => current.max(maybe_max),
+                    None => maybe_max,
+                }),
+            )
+        } else {
+            (Some(maybe_min), Some(maybe_max))
+        };
+        let count = floats::add(self.count, floats::of_count(n));
+        let (centroids, values_sum) = compress::compress_sorted(&self.centroids, self.max_size, &sorted_values, count);
+        TDigest {
+            centroids,
+            max_size: self.max_size,
+            sum: floats::add(self.sum, values_sum),
+            count,
+            max,
+            min,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// One digest of several. Pending values are flushed first. It keeps the largest `max_size` of the inputs, and
+    /// with no inputs it keeps 100.
+    pub fn merge_digests(mut digests: Vec<TDigest>) -> TDigest
+        ensures count { result.count ≡ specs.merged_count specs.positive_zero (map (λ d. d.count) digests) }
+        ensures min { result.min ≡ specs.merged_least None (map (λ d. d.min) digests) }
+        ensures max { result.max ≡ specs.merged_greatest None (map (λ d. d.max) digests) }
+        ensures size { result.max_size < 2 ^ 53 → length result.centroids ≤ result.max_size }
+    {
+        let mut i = 0;
+        while i < digests.len() {
+            digests[i].flush();
+            i += 1;
+        }
+        let mut max_size = 0;
+        let mut n_centroids: usize = 0;
+        for digest in &digests {
+            if digest.max_size > max_size {
+                max_size = digest.max_size;
+            }
+            n_centroids = n_centroids.saturating_add(digest.centroids.len());
+        }
+        // Each digest keeps at least one centroid, so this is the crate's `unwrap_or(100)`.
+        if max_size == 0 {
+            max_size = 100;
+        }
+        if n_centroids == 0 {
+            return TDigest::new_with_size(max_size);
+        }
+
+        let mut centroids: Vec<Centroid> = Vec::with_capacity(n_centroids);
+        let mut count: f64 = 0.0;
+        let mut sum: f64 = 0.0;
+        let mut min: Option<f64> = None;
+        let mut max: Option<f64> = None;
+        for digest in &digests {
+            let curr_count = digest.count;
+            if curr_count > 0.0 {
+                let digest_min = match digest.min {
+                    Some(m) => m,
+                    None => 0.0,
+                };
+                let digest_max = match digest.max {
+                    Some(m) => m,
+                    None => 0.0,
+                };
+                min = Some(match min {
+                    Some(v) => v.min(digest_min),
+                    None => digest_min,
+                });
+                max = Some(match max {
+                    Some(v) => v.max(digest_max),
+                    None => digest_max,
+                });
+                count = floats::add(count, curr_count);
+                sum = floats::add(sum, digest.sum);
+                centroids.extend_from_copies(&digest.centroids);
+            }
+        }
+        if centroids.is_empty() {
+            return TDigest::new_with_size(max_size);
+        }
+
+        sort_centroids(&mut centroids);
+        let compressed = compress::compress_centroids(&centroids, max_size, count);
+        TDigest {
+            centroids: compressed,
+            max_size,
+            sum,
+            count,
+            max,
+            min,
+            buffer: Vec::new(),
+        }
+    }
+}

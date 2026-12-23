@@ -1,0 +1,37 @@
+-- Copyright 2026 The tdigest-rattle Authors
+-- SPDX-License-Identifier: GPL-3.0-only
+
+-- Laws of lists.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from native.List use get_elem?, replicate
+from RattleGenerated.Prelude use Some
+from std.List use List, Permᴰ, [], ◌++◌, ◌∷◌
+from Rattle.tdigest.specs use All
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+pub replicate-snoc : {A : Type 0} (n : ℕ) (x : A) → replicate (n + 1) x ≡ replicate n x ++ [ x ]
+unfolding replicate
+replicate-snoc zero x = refl
+replicate-snoc (suc n) x =
+    let e : suc n + 1 ≡ suc (n + 1) = omega in
+    ap (λ k. replicate k x) e ∙ ap (λ t. x ∷ t) (replicate-snoc n x)
+
+-- ---- `All`, a property of each item
+
+pub all-append : {A : Type 0} (P : A → Type 0) (xs ys : List A) → All xs P → All ys P → All (xs ++ ys) P
+all-append P [] ys _ rest = rest
+all-append P (x ∷ xs) ys all rest = (all.0, all-append P xs ys all.1 rest)
+
+pub all-snoc : {A : Type 0} (P : A → Type 0) (xs : List A) (x : A) → All xs P → P x → All (xs ++ [ x ]) P
+all-snoc P xs x all last = all-append P xs [ x ] all (last, tt)
+
+pub all-moves : {A : Type 0} (P : A → Type 0) {xs ys : List A} → Permᴰ xs ys → All xs P → All ys P
+all-moves P Permᴰ.nil all = all
+all-moves P (Permᴰ.cons e d) all = (subst P e all.0, all-moves P d all.1)
+all-moves P (Permᴰ.swap e₁ e₂) all = (subst P e₂ all.1.0, (subst P e₁ all.0, all.1.1))
+all-moves P (Permᴰ.trans d₁ d₂) all = all-moves P d₂ (all-moves P d₁ all)
+
+pub all-at : {A : Type 0} (P : A → Type 0) (xs : List A) (i : ℕ) (x : A) → All xs P → get_elem? xs i ≡ Some x → P x
+all-at P [] i x _ h = absurd (grind only (h))
+all-at P (y ∷ ys) zero x all h = subst P (grind only (h)) all.0
+all-at P (y ∷ ys) (suc i) x all h = all-at P ys i x all.1 h

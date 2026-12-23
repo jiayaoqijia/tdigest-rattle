@@ -1,0 +1,376 @@
+// Copyright 2026 The tdigest-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Derived from the Rust crate tdigest 1.1.1 by Paul Meng, under the Apache License 2.0 (see licenses/tdigest).
+
+//! The greedy pass that compresses a sorted stream of centroids, and its fast path for values of weight one: two lanes
+//! of buckets built side by side.
+
+use crate::digest::{sort_centroids, Centroid};
+use crate::floats;
+
+ghost { from RattleIeee.Compare use le };
+ghost { from RattleIeee.Float use canonicalize };
+
+/// `fold_values` tries two lanes from this many values on.
+const TWO_LANES_FROM: usize = 256;
+/// ... and from this many values per bucket of the digest on ...
+const VALUES_PER_BUCKET: usize = 12;
+/// ... and only if the first lane gets at least this many.
+const MIN_LANE: usize = 64;
+/// Whole numbers below this are exact in `f64`.
+const EXACT: u64 = 9_007_199_254_740_992;
+
+/// The greedy pass: `curr` is the centroid being built, `weight_so_far` the weight taken so far, `limit` the limit of
+/// the current bucket and `k_limit` the index of the next limit.
+#[derive(Clone, Copy)]
+pub(crate) struct Greedy {
+    pub(crate) curr: Centroid,
+    pub(crate) weight_so_far: f64,
+    pub(crate) limit: f64,
+    pub(crate) k_limit: f64,
+
+    ghost weighed: { specs.heavy curr.weight },
+}
+
+impl Greedy {
+    /// The first bucket, with `first` in it.
+    pub(crate) fn new(first: Centroid, max_size: usize, count: f64) -> Greedy
+        requires { specs.heavy first.weight }
+        ensures {
+            (result.k_limit ≡ specs.float 2) × (le (specs.float max_size) (specs.float 1) ≡ true → result.limit ≡ specs.infinity)
+                × (result.weight_so_far ≡ first.weight)
+        }
+    {
+        Greedy {
+            curr: first,
+            weight_so_far: first.weight,
+            limit: floats::weight_limit(1.0, max_size, count),
+            k_limit: 2.0,
+        }
+    }
+
+    /// Absorbs `next` if the running weight stays within the limit, and otherwise ends the bucket and starts the next
+    /// one with `next`.
+    pub(crate) fn push(&mut self, next: Centroid, compressed: &mut Vec<Centroid>, max_size: usize, count: f64)
+        requires { specs.heavy next.weight }
+        requires weighed { specs.All compressed.old (λ c. specs.heavy c.weight) }
+        ensures weighed { specs.All compressed.new (λ c. specs.heavy c.weight) }
+        ensures weighs {
+            specs.heavy self.old.weight_so_far → specs.heavy next.weight → specs.heavy self.new.weight_so_far
+        }
+        ensures buckets {
+            ((compressed.new ≡ compressed.old) × (self.new.limit ≡ self.old.limit) × (self.new.k_limit ≡ self.old.k_limit))
+                ⊎ ((length compressed.new ≡ length compressed.old + 1)
+                    × (specs.heavy self.new.weight_so_far → self.old.limit ≢ specs.infinity)
+                    × (le (specs.float max_size) self.old.k_limit ≡ true → self.new.limit ≡ specs.infinity)
+                    × (canonicalize self.new.k_limit ≡ specs.sum self.old.k_limit specs.one))
+        }
+    {
+        self.weight_so_far = floats::add(self.weight_so_far, next.weight);
+        if self.weight_so_far <= self.limit {
+            self.curr.merge(next.mean, next.weight);
+        } else {
+            compressed.push(self.curr);
+            self.limit = floats::weight_limit(self.k_limit, max_size, count);
+            self.k_limit = floats::add(self.k_limit, 1.0);
+            self.curr = next;
+        }
+    }
+}
+
+/// Merges the ascending `sorted_values`, as centroids of weight one, into the sorted `centroids`, and compresses the
+/// stream in one greedy pass. Gives the new centroids, sorted, and the sum of the values, taken in order from -0.
+pub(crate) fn compress_sorted(
+    centroids: &[Centroid],
+    max_size: usize,
+    sorted_values: &[f64],
+    count: f64,
+) -> (Vec<Centroid>, f64)
+    requires { 0 < length sorted_values.now }
+    requires weighed { specs.All centroids.now (λ c. specs.heavy c.weight) }
+    ensures { 0 < length result.0 }
+    ensures weighed { specs.All result.0 (λ c. specs.heavy c.weight) }
+{
+    let capacity = max_size.min(centroids.len().saturating_add(sorted_values.len()));
+    let mut compressed: Vec<Centroid> = Vec::with_capacity(capacity);
+    let mut values_sum = floats::negative_zero();
+
+    // An existing centroid goes first only if its mean is below the next value.
+    let first_value = sorted_values[0];
+    let centroid_first = if centroids.len() > 0 { centroids[0].mean < first_value } else { false };
+    let (first, mut next_value, rest) = if centroid_first {
+        (centroids[0], 0, 1)
+    } else {
+        values_sum = floats::add(values_sum, first_value);
+        (Centroid::new(first_value, 1.0), 1, 0)
+    };
+    let mut greedy = Greedy::new(first, max_size, count);
+    let mut c = rest;
+    while c < centroids.len() {
+        let centroid = centroids[c];
+        while next_value < sorted_values.len() {
+            let value = sorted_values[next_value];
+            if centroid.mean < value {
+                break;
+            }
+            values_sum = floats::add(values_sum, value);
+            greedy.push(Centroid::new(value, 1.0), &mut compressed, max_size, count);
+            next_value += 1;
+        }
+        greedy.push(centroid, &mut compressed, max_size, count);
+        c += 1;
+    }
+    fold_values(&mut greedy, &sorted_values[next_value..], &mut compressed, &mut values_sum, max_size, count);
+    compressed.push(greedy.curr);
+    sort_centroids(&mut compressed);
+    (compressed, values_sum)
+}
+
+/// The greedy pass of `merge_digests`, over sorted centroids.
+pub(crate) fn compress_centroids(centroids: &[Centroid], max_size: usize, count: f64) -> Vec<Centroid>
+    requires { 0 < length centroids.now }
+    requires weighed { specs.All centroids.now (λ c. specs.heavy c.weight) }
+    requires sized { 0 < max_size }
+    ensures { 0 < length result }
+    ensures weighed { specs.All result (λ c. specs.heavy c.weight) }
+    ensures size { max_size < 2 ^ 53 → length result ≤ max_size }
+{
+    let compressed_capacity = max_size.min(centroids.len());
+    let mut compressed: Vec<Centroid> = Vec::with_capacity(compressed_capacity);
+    let mut greedy = Greedy::new(centroids[0], max_size, count);
+    let mut i = 1;
+    while i < centroids.len() {
+        greedy.push(centroids[i], &mut compressed, max_size, count);
+        i += 1;
+    }
+    compressed.push(greedy.curr);
+    sort_centroids(&mut compressed);
+    compressed
+}
+
+/// Values of weight one that continue a greedy pass whose running weight is a whole number: the lane takes
+/// `values[pos..end]` of the slice that its methods are given.
+#[derive(Drop)]
+pub(crate) struct Lane {
+    pub(crate) pos: usize,
+    pub(crate) end: usize,
+    pub(crate) curr: Centroid,
+    pub(crate) remaining: usize,
+    pub(crate) weight: u64,
+    pub(crate) limit: f64,
+    pub(crate) k_limit: f64,
+
+    ghost order: { (pos ≤ end) × (remaining + pos ≤ end) × (weight + (end - pos) < 2 ^ 53) },
+    ghost weighed: { specs.heavy curr.weight },
+}
+
+impl Lane {
+    fn new(greedy: &Greedy, weight: u64, pos: usize, end: usize) -> Lane
+        requires { (pos ≤ end) × (weight + (end - pos) < 2 ^ 53) }
+        ensures { (result.pos ≡ pos) × (result.end ≡ end) }
+    {
+        Lane {
+            pos,
+            end,
+            curr: greedy.curr,
+            remaining: floats::absorbable(greedy.limit, weight, end - pos),
+            weight,
+            limit: greedy.limit,
+            k_limit: greedy.k_limit,
+        }
+    }
+
+    /// The open bucket absorbed the next `steps` values.
+    fn advance(&mut self, steps: usize)
+        requires { steps ≤ self.old.remaining }
+        ensures {
+            (self.new.pos ≡ self.old.pos + steps) × (self.new.end ≡ self.old.end)
+                × (self.new.remaining ≡ self.old.remaining - steps)
+        }
+    {
+        self.pos += steps;
+        self.remaining -= steps;
+        self.weight += steps as u64;
+    }
+
+    /// Ends the open bucket and starts the next one with the next value.
+    fn next_bucket(&mut self, values: &[f64], compressed: &mut Vec<Centroid>, max_size: usize, count: f64)
+        requires { (self.old.pos < self.old.end) × (self.old.end ≤ length values.now) }
+        ensures { (self.new.pos ≡ self.old.pos + 1) × (self.new.end ≡ self.old.end) }
+        requires weighed { specs.All compressed.old (λ c. specs.heavy c.weight) }
+        ensures weighed { specs.All compressed.new (λ c. specs.heavy c.weight) }
+    {
+        compressed.push(self.curr);
+        self.limit = floats::weight_limit(self.k_limit, max_size, count);
+        self.k_limit = floats::add(self.k_limit, 1.0);
+        self.curr = Centroid::new(values[self.pos], 1.0);
+        self.pos += 1;
+        self.weight += 1;
+        self.remaining = floats::absorbable(self.limit, self.weight, self.end - self.pos);
+    }
+
+    /// Folds the rest of the lane. The sum goes on through `values[*summed..]`, one value for each value absorbed.
+    fn finish(
+        &mut self,
+        values: &[f64],
+        compressed: &mut Vec<Centroid>,
+        summed: &mut usize,
+        sum: &mut f64,
+        max_size: usize,
+        count: f64,
+    )
+        requires { (self.old.end ≤ length values.now) × (summed.old + (self.old.end - self.old.pos) ≤ length values.now) }
+        ensures {
+            (self.new.pos ≡ self.new.end) × (self.new.end ≡ self.old.end)
+                × (summed.new ≤ summed.old + (self.old.end - self.old.pos))
+        }
+        requires weighed { specs.All compressed.old (λ c. specs.heavy c.weight) }
+        ensures weighed { specs.All compressed.new (λ c. specs.heavy c.weight) }
+    {
+        'buckets: loop {
+            let steps = self.remaining;
+            let mut j = 0;
+            while j < steps {
+                self.curr.merge(values[self.pos + j], 1.0);
+                *sum = floats::add(*sum, values[*summed + j]);
+                j += 1;
+            }
+            *summed += steps;
+            self.advance(steps);
+            if self.pos == self.end {
+                return;
+            }
+            self.next_bucket(values, compressed, max_size, count);
+        }
+    }
+
+    fn into_greedy(&self) -> Greedy {
+        Greedy {
+            curr: self.curr,
+            weight_so_far: floats::of_whole(self.weight),
+            limit: self.limit,
+            k_limit: self.k_limit,
+        }
+    }
+}
+
+/// Feeds the values of weight one, which follow all that `greedy` took, to the greedy pass, and adds them to `sum` in
+/// order: with the same result as `greedy.push` on one after the other and `*sum += value`.
+fn fold_values(
+    greedy: &mut Greedy,
+    values: &[f64],
+    compressed: &mut Vec<Centroid>,
+    sum: &mut f64,
+    max_size: usize,
+    count: f64,
+)
+    requires weighed { specs.All compressed.old (λ c. specs.heavy c.weight) }
+    ensures weighed { specs.All compressed.new (λ c. specs.heavy c.weight) }
+{
+    let n = values.len();
+    let (split, weight0, weight, limit, k_limit) = match split_point(greedy, n, max_size, count) {
+        Some(found) => found,
+        None => {
+            for value in values {
+                *sum = floats::add(*sum, *value);
+                greedy.push(Centroid::new(*value, 1.0), compressed, max_size, count);
+            }
+            return;
+        }
+    };
+    let mut first = Lane::new(greedy, weight0, 0, split);
+    let mut second = Lane {
+        pos: split + 1,
+        end: n,
+        curr: Centroid::new(values[split], 1.0),
+        remaining: floats::absorbable(limit, weight, n - split - 1),
+        weight,
+        limit,
+        k_limit,
+    };
+    let mut second_compressed: Vec<Centroid> = Vec::with_capacity(max_size);
+    // How many of `values` are in `sum`: never more than the two lanes took.
+    let mut summed = 0;
+    'pairs: loop {
+        let steps = first.remaining.min(second.remaining);
+        let mut j = 0;
+        while j < steps {
+            first.curr.merge(values[first.pos + j], 1.0);
+            second.curr.merge(values[second.pos + j], 1.0);
+            *sum = floats::add(*sum, values[summed + 2 * j]);
+            *sum = floats::add(*sum, values[summed + 2 * j + 1]);
+            j += 1;
+        }
+        summed += 2 * steps;
+        first.advance(steps);
+        second.advance(steps);
+        if first.remaining == 0 {
+            if first.pos == first.end {
+                break;
+            }
+            first.next_bucket(values, compressed, max_size, count);
+        }
+        if second.remaining == 0 {
+            if second.pos == second.end {
+                break;
+            }
+            second.next_bucket(values, &mut second_compressed, max_size, count);
+        }
+    }
+    // At most one lane has values left.
+    first.finish(values, compressed, &mut summed, sum, max_size, count);
+    second.finish(values, &mut second_compressed, &mut summed, sum, max_size, count);
+    // The values that started buckets are not in the sum yet.
+    let mut k = summed;
+    while k < n {
+        *sum = floats::add(*sum, values[k]);
+        k += 1;
+    }
+    // The first lane's last bucket ends where the second lane starts.
+    compressed.push(first.curr);
+    compressed.extend_from_copies(&second_compressed);
+    *greedy = second.into_greedy();
+}
+
+/// Where `fold_values` splits `n` values of weight one that continue `greedy`: the last bucket boundary at or before
+/// the middle, as the index of the value that starts a bucket there, the whole running weight before the lanes, and
+/// that bucket's running weight, limit and next index of a limit. `None` where the running weight isn't a whole
+/// number, and where two lanes don't pay.
+fn split_point(greedy: &Greedy, n: usize, max_size: usize, count: f64) -> Option<(usize, u64, u64, f64, f64)>
+    ensures {
+        (s : _) → result ≡ Some s → (s.0 < n) × (s.2 ≡ s.1 + s.0 + 1) × (s.1 + n < 2 ^ 53)
+    }
+{
+    let exact = floats::exact_weight(greedy.weight_so_far, n);
+    if !exact || n < TWO_LANES_FROM || n / VALUES_PER_BUCKET < max_size {
+        return None;
+    }
+    let weight = floats::whole(greedy.weight_so_far);
+    // The test above makes every running weight a whole number below 2^53. This says it again in whole numbers, for
+    // the proof, and is never false after it.
+    if n as u64 >= EXACT || weight >= EXACT - n as u64 {
+        return None;
+    }
+    let middle = (n - 1) / 2;
+    let mut start = floats::absorbable(greedy.limit, weight, n);
+    let mut k_limit = greedy.k_limit;
+    let mut split: Option<(usize, u64, u64, f64, f64)> = None;
+    while start <= middle {
+        let running = weight + start as u64 + 1;
+        let limit = floats::weight_limit(k_limit, max_size, count);
+        k_limit = floats::add(k_limit, 1.0);
+        split = Some((start, weight, running, limit, k_limit));
+        start += 1 + floats::absorbable(limit, running, n - start - 1);
+    }
+    match split {
+        Some(found) => {
+            if found.0 >= MIN_LANE {
+                Some(found)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}

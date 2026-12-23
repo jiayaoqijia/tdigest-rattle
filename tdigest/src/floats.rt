@@ -1,0 +1,352 @@
+// Copyright 2026 The tdigest-rattle Authors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Derived from the Rust crate tdigest 1.1.1 by Paul Meng, under the Apache License 2.0 (see licenses/tdigest).
+
+//! The arithmetic of floats, as the crate writes it. This module is in the Rust dialect, where a float may be a NaN
+//! and a cast rounds or saturates, as in Rust. Each function is the crate's, statement by statement.
+
+#![dialect(Rust)]
+
+ghost { from RattleIeee.Float use canonicalize };
+ghost { from RattleIeee.Compare use le };
+
+/// `a + b`, rounded once.
+#[total]
+pub(crate) fn add(a: f64, b: f64) -> f64
+    ensures { canonicalize result ≡ specs.sum a b }
+{
+    a + b
+}
+
+/// A count as a float, rounded to the nearest.
+#[total]
+pub(crate) fn of_count(n: usize) -> f64
+    ensures { canonicalize result ≡ specs.float n }
+{
+    n as f64
+}
+
+/// The crate's `interpolate`: `left + (right - left) * fraction` without overflowing the difference.
+#[total]
+pub(crate) fn interpolate(left: f64, right: f64, fraction: f64) -> f64 {
+    if left == right {
+        left
+    } else if left.is_sign_negative() == right.is_sign_negative() {
+        left + (right - left) * fraction
+    } else {
+        left * (1.0 - fraction) + right * fraction
+    }
+}
+
+/// `(value - left) / (right - left)`, halving the operands when the width overflows.
+#[total]
+pub(crate) fn fraction_between(value: f64, left: f64, right: f64) -> f64 {
+    let width = right - left;
+    if width.is_finite() {
+        (value - left) / width
+    } else {
+        (value / 2.0 - left / 2.0) / (right / 2.0 - left / 2.0)
+    }
+}
+
+/// `value` clamped to `[lower, upper]`, and `lower` if `value` is NaN.
+#[total]
+pub(crate) fn clamp_to(value: f64, lower: f64, upper: f64) -> f64 {
+    if lower <= value {
+        if value <= upper {
+            value
+        } else {
+            upper
+        }
+    } else {
+        lower
+    }
+}
+
+/// Rust's `f64::clamp(value, 0.0, 1.0)`, which gives the NaN back.
+#[total]
+pub(crate) fn clamp_unit(value: f64) -> f64
+    ensures { result ≡ specs.clamp_unit value }
+{
+    let mut x = value;
+    if x < 0.0 {
+        x = 0.0;
+    }
+    if x > 1.0 {
+        x = 1.0;
+    }
+    x
+}
+
+/// The mean after absorbing `weight` samples of mean `mean` into a centroid of mean `old` and weight `old_weight`,
+/// whose new weight is `new_weight`: the crate's `Centroid::merge`, after its test for equal means.
+#[total]
+pub(crate) fn merged_mean(old: f64, mean: f64, weight: f64, new_weight: f64) -> f64 {
+    let added_fraction = weight / new_weight;
+    let combined = old * (1.0 - added_fraction) + mean * added_fraction;
+    if !combined.is_finite() || (combined < old && combined < mean) || (combined > old && combined > mean) {
+        interpolate(old, mean, added_fraction)
+    } else {
+        combined
+    }
+}
+
+/// The profile of a centroid's samples over its rank interval.
+#[total]
+pub(crate) fn profile(single: bool, first: bool, last: bool, t: f64, x: f64) -> f64 {
+    if single {
+        if x < 0.5 {
+            (2.0 * x) * t
+        } else {
+            t + (1.0 - t) * (2.0 * x - 1.0)
+        }
+    } else if 3.0 * t < 1.0 {
+        if last {
+            (3.0 * t) * (x * x)
+        } else {
+            let start = 1.0 - 3.0 * t;
+            if x <= start {
+                0.0
+            } else {
+                let u = clamp_to((x - start) / (3.0 * t), 0.0, 1.0);
+                u * u
+            }
+        }
+    } else if 3.0 * t > 2.0 {
+        if first {
+            let s = 1.0 - x;
+            1.0 - (3.0 - 3.0 * t) * (s * s)
+        } else {
+            let end = 3.0 - 3.0 * t;
+            if x >= end {
+                1.0
+            } else {
+                let u = clamp_to((end - x) / end, 0.0, 1.0);
+                1.0 - u * u
+            }
+        }
+    } else {
+        let a = 6.0 * t - 3.0;
+        if a <= 0.0 {
+            x * clamp_to(1.0 + a * (1.0 - x), 0.0, 1.0)
+        } else {
+            1.0 - (1.0 - x) * clamp_to(1.0 - a * x, 0.0, 1.0)
+        }
+    }
+}
+
+/// The slope of the monotone cubic at a knot, from the secants on either side (Fritsch and Butland).
+#[total]
+pub(crate) fn slope_between(left_slope: f64, left_spacing: f64, right_slope: f64, right_spacing: f64) -> f64 {
+    if left_slope > 0.0 && right_slope > 0.0 {
+        let left_weight = 2.0 * right_spacing + left_spacing;
+        let right_weight = right_spacing + 2.0 * left_spacing;
+        (left_weight + right_weight) / (left_weight / left_slope + right_weight / right_slope)
+    } else {
+        0.0
+    }
+}
+
+/// The slope between two knots and their spacing: half of the sum of their weights.
+#[total]
+pub(crate) fn secant(left: f64, left_weight: f64, right: f64, right_weight: f64) -> (f64, f64) {
+    let spacing = (left_weight + right_weight) / 2.0;
+    ((right - left) / spacing, spacing)
+}
+
+/// The cubic Hermite value at the boundary of two centroids, before it is clamped.
+#[total]
+pub(crate) fn hermite(left_mean: f64, right_mean: f64, total: f64, t: f64, left_slope: f64, right_slope: f64) -> f64 {
+    let s = 1.0 - t;
+    left_mean
+        + (right_mean - left_mean) * (t * t * (3.0 - 2.0 * t))
+        + total / 2.0 * (t * s * s * left_slope - t * t * s * right_slope)
+}
+
+/// The quadratic scale function.
+#[total]
+pub(crate) fn k_to_q(k: f64, d: f64) -> f64 {
+    let k_div_d = k / d;
+    if k_div_d >= 0.5 {
+        let base = 1.0 - k_div_d;
+        1.0 - 2.0 * base * base
+    } else {
+        2.0 * k_div_d * k_div_d
+    }
+}
+
+/// The limit of the running weight of bucket `k`: infinite from `max_size` on.
+#[total]
+pub(crate) fn weight_limit(k: f64, max_size: usize, count: f64) -> f64
+    ensures { le (specs.float max_size) k ≡ true → result ≡ specs.infinity }
+{
+    if k >= max_size as f64 {
+        f64::INFINITY
+    } else {
+        k_to_q(k, max_size as f64) * count
+    }
+}
+
+/// How many further weight-one values a bucket absorbs when its running weight is the whole number `weight` and its
+/// limit is `limit`.
+#[total]
+pub(crate) fn absorbable(limit: f64, weight: u64, available: usize) -> usize
+    ensures { result ≤ available }
+{
+    (limit as u64).saturating_sub(weight).min(available as u64) as usize
+}
+
+/// Whether the running weight is a whole number from 1 on, and stays below 2^53 with `n` more ones.
+#[total]
+pub(crate) fn exact_weight(weight: f64, n: usize) -> bool
+{
+    weight >= 1.0 && weight + (n as f64) < 9_007_199_254_740_992.0 && weight == (weight as u64) as f64
+}
+
+/// The running weight, whole, as the crate casts it.
+#[total]
+pub(crate) fn whole(weight: f64) -> u64
+{
+    weight as u64
+}
+
+/// A whole running weight below 2^53 as a float.
+#[total]
+pub(crate) fn of_whole(weight: u64) -> f64 {
+    weight as f64
+}
+
+/// The key of `f64::total_cmp`: its order is that of the keys as unsigned numbers.
+#[total]
+pub(crate) fn order_key(x: f64) -> u64 {
+    let bits = x.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | (1 << 63)
+    }
+}
+
+/// `a / b`, rounded once.
+#[total]
+pub(crate) fn div(a: f64, b: f64) -> f64 {
+    a / b
+}
+
+/// The crate's `Centroid::merge`: the new mean and weight of a centroid of mean `mean0` and weight `weight0` that
+/// absorbs `weight` samples of mean `mean`.
+#[total]
+pub(crate) fn merge(mean0: f64, weight0: f64, mean: f64, weight: f64) -> (f64, f64)
+    ensures { specs.heavy weight0 → specs.heavy weight → specs.heavy result.1 }
+{
+    let new_weight = weight0 + weight;
+    if mean0 == mean {
+        return (mean0, new_weight);
+    }
+    (merged_mean(mean0, mean, weight, new_weight), new_weight)
+}
+
+/// The crate's `Centroid::add`: the new mean and weight of the centroid, and the sum that it gives.
+#[total]
+pub(crate) fn centroid_add(mean0: f64, weight0: f64, sum: f64, weight: f64) -> (f64, f64, f64) {
+    if sum == 0.0 && weight == 0.0 {
+        return (mean0, weight0, weight0 * mean0);
+    }
+    let new_sum: f64 = sum + weight0 * mean0;
+    let new_weight: f64 = weight0 + weight;
+    if weight > 0.0 && (sum / weight).is_finite() {
+        let (mean1, weight1) = merge(mean0, weight0, sum / weight, weight);
+        return (mean1, weight1, new_sum);
+    }
+    (new_sum / new_weight, new_weight, new_sum)
+}
+
+/// `a - b`, rounded once.
+#[total]
+pub(crate) fn sub(a: f64, b: f64) -> f64 {
+    a - b
+}
+
+/// `a * b`, rounded once.
+#[total]
+pub(crate) fn mul(a: f64, b: f64) -> f64
+    ensures { canonicalize result ≡ specs.product a b }
+{
+    a * b
+}
+
+/// The sum of no values, as the crate starts it.
+#[total]
+pub(crate) fn negative_zero() -> f64 {
+    -0.0
+}
+
+/// The crate's `interpolate_quantile`, for a centroid of mean `mean` and weight `weight`.
+#[total]
+pub(crate) fn interpolate_quantile(
+    mean: f64,
+    weight: f64,
+    first: bool,
+    last: bool,
+    rank: f64,
+    weight_before: f64,
+    lower: f64,
+    upper: f64,
+) -> f64 {
+    if lower < upper {
+        let position = clamp_to((rank - weight_before) / weight, 0.0, 1.0);
+        let mean_at = clamp_to(fraction_between(mean, lower, upper), 0.0, 1.0);
+        let fraction = clamp_to(profile(weight <= 1.0, first, last, mean_at, position), 0.0, 1.0);
+        clamp_to(interpolate(lower, upper, fraction), lower, upper)
+    } else {
+        lower
+    }
+}
+
+/// The rank of a value below the first centroid's mean, of `count`.
+#[total]
+pub(crate) fn rank_below_first(value: f64, min: f64, mean: f64, weight: f64, count: f64) -> f64 {
+    let width = mean - min;
+    let rank = if width > 0.0 {
+        fraction_between(value, min, mean) * weight / 2.0
+    } else {
+        0.0
+    };
+    clamp_unit(rank / count)
+}
+
+/// The rank of a value between the centres of two centroids.
+#[total]
+pub(crate) fn rank_between(
+    value: f64,
+    weight_before: f64,
+    left_mean: f64,
+    left_weight: f64,
+    right_mean: f64,
+    right_weight: f64,
+    count: f64,
+) -> f64 {
+    let left_rank = weight_before + left_weight / 2.0;
+    let right_rank = weight_before + left_weight + right_weight / 2.0;
+    let width = right_mean - left_mean;
+    let rank = if width > 0.0 {
+        left_rank + fraction_between(value, left_mean, right_mean) * (right_rank - left_rank)
+    } else {
+        right_rank
+    };
+    clamp_unit(rank / count)
+}
+
+/// The rank of a value above the last centroid's mean.
+#[total]
+pub(crate) fn rank_above_last(value: f64, mean: f64, weight: f64, max: f64, count: f64) -> f64 {
+    let last_rank = count - weight / 2.0;
+    let width = max - mean;
+    let rank = if width > 0.0 {
+        last_rank + fraction_between(value, mean, max) * (count - last_rank)
+    } else {
+        count
+    };
+    clamp_unit(rank / count)
+}
