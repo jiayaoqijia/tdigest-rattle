@@ -5,9 +5,9 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from native.List use get_elem?, replicate
 from RattleGenerated.Prelude use Some
-from std.List use List, Permᴰ, [], ◌++◌, ◌∷◌
+from std.List use List, Permᴰ, [], map, map-append, ◌++◌, ◌∷◌
 from Rattle.tdigest.specs use All
-from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub replicate-snoc : {A : Type 0} (n : ℕ) (x : A) → replicate (n + 1) x ≡ replicate n x ++ [ x ]
 unfolding replicate
@@ -35,3 +35,11 @@ pub all-at : {A : Type 0} (P : A → Type 0) (xs : List A) (i : ℕ) (x : A) →
 all-at P [] i x _ h = absurd (grind only (h))
 all-at P (y ∷ ys) zero x all h = subst P (grind only (h)) all.0
 all-at P (y ∷ ys) (suc i) x all h = all-at P ys i x all.1 h
+
+-- One more item, for which `f` gives `b`, after items for which it gave `b` each time.
+pub map-step : {A B : Type 0} (f : A → B) (xs ys : List A) (x : A) (t : ℕ) (b : B)
+    → ys ≡ xs ++ [ x ] → map f xs ≡ replicate t b → f x ≡ b → map f ys ≡ replicate (t + 1) b
+unfolding map
+map-step f xs ys x t b e h hx =
+    ap (map f) e ∙ map-append f xs [ x ] ∙ ap (λ l. l ++ [ f x ]) h ∙ ap (λ c. replicate t b ++ [ c ]) hx
+      ∙ sym (replicate-snoc t b)

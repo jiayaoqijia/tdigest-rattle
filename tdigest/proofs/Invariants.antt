@@ -11,8 +11,9 @@ from Rattle.tdigest.contracts use digest-TDigest-Value
 from RattleGenerated.Prelude use [], eqb, false, true
 from native.List use get_elem?, replicate
 from std.List use map
-from Rattle.tdigest.specs use All, heavy, counted, greatest_of, least_of, summed
-from RattleIeee.Float use canonicalize
+from Rattle.tdigest.specs use All, Answered, Between, heavy, counted, greatest_of, least_of, summed
+from RattleIeee.Float use Float, canonicalize
+from RattleFloats.Value use IsFinite
 from Rattle.tdigest.specs use Bounded
 from Rattle.tdigest.crate.given use
     digest-impl-TDigest-extend_values-given,
@@ -73,7 +74,10 @@ compress-compress_sorted = record {
 abbrev pub compress-compress_centroids {𝓁} : compress-compress_centroids-given {𝓁, _}
 compress-compress_centroids = record {
   loop-i = λ now. (now.i ≤ length now.centroids.now) × All now.compressed (λ c. heavy c.weight)
-      × heavy now.greedy.weight_so_far × Bounded now.max_size (length now.compressed) now.greedy.k_limit now.greedy.limit;
+      × heavy now.greedy.weight_so_far × Bounded now.max_size (length now.compressed) now.greedy.k_limit now.greedy.limit
+      × ((lo hi : Float) → IsFinite lo → IsFinite hi → All now.centroids.now (λ c. IsFinite c.mean × Between lo hi c.mean)
+          → All now.centroids.now (λ c. IsFinite c.weight)
+          → IsFinite now.greedy.curr.mean × Between lo hi now.greedy.curr.mean × All now.compressed (λ c. IsFinite c.mean × Between lo hi c.mean));
   loop-i-measure = λ now. length now.centroids - now.i;
 }
 
@@ -132,9 +136,11 @@ query-impl-TDigest-quantile_flushed = record {
 
 abbrev pub query-impl-TDigest-quantiles_flushed {𝓁} : query-impl-TDigest-quantiles_flushed-given {𝓁, _}
 query-impl-TDigest-quantiles_flushed = record {
-  loop-t = λ now. (now.t ≤ length now.qs.now) × (length now.out ≡ now.t) × (map is_none now.out ≡ replicate now.t (eqb (length now.self.now.centroids + length now.self.now.buffer) 0));
+  loop-t = λ now. (now.t ≤ length now.qs.now) × (length now.out ≡ now.t) × (map is_none now.out ≡ replicate now.t (eqb (length now.self.now.centroids + length now.self.now.buffer) 0))
+      × ((lo hi : Float) → now.self.now.min ≡ Some lo → now.self.now.max ≡ Some hi → All now.self.now.centroids (λ c. Between lo hi c.mean) → All now.out (Answered lo hi));
   loop-t-measure = λ now. length now.qs - now.t;
-  loop-t-then-len-lt16 = λ now. (now.t ≤ length now.qs.now) × (length now.out ≡ now.t) × (map is_none now.out ≡ replicate now.t (eqb (length now.self.now.centroids + length now.self.now.buffer) 0));
+  loop-t-then-len-lt16 = λ now. (now.t ≤ length now.qs.now) × (length now.out ≡ now.t) × (map is_none now.out ≡ replicate now.t (eqb (length now.self.now.centroids + length now.self.now.buffer) 0))
+      × ((lo hi : Float) → now.self.now.min ≡ Some lo → now.self.now.max ≡ Some hi → All now.self.now.centroids (λ c. Between lo hi c.mean) → All now.out (Answered lo hi));
   loop-t-then-len-lt16-measure = λ now. length now.qs - now.t;
   loop-k = λ now. (now.k ≤ now.len) × (now.len ≡ length now.self.now.centroids)
       × (length now.starts + now.k ≡ now.len);
@@ -146,11 +152,13 @@ query-impl-TDigest-quantiles_flushed = record {
       × (length now.starts ≡ now.len) × (length now.secants ≡ now.len + 1) × (length now.slopes ≡ now.j);
   loop-j-2-measure = λ now. now.len + 1 - now.j;
   loop-i = λ now. (1 ≤ now.i) × (now.i ≤ now.len) × (now.len ≡ length now.self.now.centroids)
-      × (length now.starts ≡ now.len) × (length now.slopes ≡ now.len + 1) × (length now.boundaries ≡ now.i);
+      × (length now.starts ≡ now.len) × (length now.slopes ≡ now.len + 1) × (length now.boundaries ≡ now.i)
+      × ((lo hi : Float) → now.self.now.min ≡ Some lo → now.self.now.max ≡ Some hi → All now.self.now.centroids (λ c. Between lo hi c.mean) → All now.boundaries (Between lo hi));
   loop-i-measure = λ now. now.len - now.i;
   loop-t-2-measure = λ now. length now.qs - now.t;
   loop-t-2 = λ now. (now.t ≤ length now.qs.now) × (length now.out ≡ now.t) × (map is_none now.out ≡ replicate now.t (eqb (length now.self.now.centroids + length now.self.now.buffer) 0)) × (now.len ≡ length now.self.now.centroids) × (0 < now.len)
-      × (length now.starts ≡ now.len) × (length now.boundaries ≡ now.len + 1);
+      × (length now.starts ≡ now.len) × (length now.boundaries ≡ now.len + 1)
+      × ((lo hi : Float) → now.self.now.min ≡ Some lo → now.self.now.max ≡ Some hi → All now.self.now.centroids (λ c. Between lo hi c.mean) → All now.boundaries (Between lo hi) × All now.out (Answered lo hi));
 }
 
 abbrev pub query-impl-TDigest-rank_flushed {𝓁} : query-impl-TDigest-rank_flushed-given {𝓁, _}

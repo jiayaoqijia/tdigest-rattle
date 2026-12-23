@@ -46,19 +46,23 @@
 > preview, and nobody has audited this code for security.
 >
 > Proved, in IEEE floats: `push` adds 1 to the count and the value to the sum, each rounded once, takes the least and
-> the greatest value with `f64::min` and `f64::max`, and appends the value to the pending ones unless the buffer
-> fills, when it compresses them; the count stays the exact number of values up to 2^53. `extend_values`, `flush`,
-> `merge_sorted` and `merge_digests` are proved to give the count, the least and the greatest value from those of
-> their inputs, and `merge_unsorted` the count; `merge_digests` keeps at most `max_size` centroids. Proved of every
-> digest: its buffer stays below 5 · `max_size`, every centroid weighs more than +0, and the least and greatest value
-> are `None`, and the count 0, exactly when it holds no value. `estimate_quantile`, `quantiles`, `estimate_rank` and
-> `mean` give `None` exactly when the digest is empty, `estimate_quantile` gives the least value for q ≤ 0 and the
-> greatest for q ≥ 1, `trimmed_mean` gives `None` for an empty digest, a NaN bound or an empty interval, and nothing
-> panics, overflows or runs for ever. Only tested: that `push`, `flush` and the other merges keep at most `max_size`
-> centroids, that the centroids keep the weight and the mean of the values, the accuracy and the monotonicity of the
-> estimates, the least and greatest value after `merge_unsorted`, and `Centroid::add`; the results have the crate's
-> bits in all 26,136 cases of the tests. Missing: serde, `Default`, `Clone`, `Debug`, `PartialEq`, `Extend` and
-> `FromIterator`. It runs on x86-64 Linux only. The rest is [missing](#what-is-missing).
+> the greatest value with `f64::min` and `f64::max`, and appends the value to the pending ones unless the buffer fills,
+> when it compresses them; the count stays the exact number of values up to 2^53. `extend_values`, `flush`,
+> `merge_sorted` and `merge_digests` are proved to give the count, the least and the greatest value from those of their
+> inputs, and `merge_unsorted` the count; `merge_digests` keeps at most `max_size` centroids. Proved of every digest:
+> its buffer stays below 5 · `max_size`, every centroid weighs more than +0, and the least and greatest value are
+> `None`, and the count 0, exactly when it holds no value. `estimate_quantile`, `quantiles`, `estimate_rank` and `mean`
+> give `None` exactly when the digest is empty, `estimate_quantile` gives the least value for q ≤ 0 and the greatest for
+> q ≥ 1, and, for a digest with no pending value whose centroids' means lie between its least and greatest value, a
+> value between those two for every q, as does each answer of `quantiles`; `estimate_rank` gives a NaN or a rank from 0
+> to 1; `trimmed_mean` gives `None` for an empty digest, a NaN bound or an empty interval, and nothing panics, overflows
+> or runs for ever. Only `new` is proved to give centroids whose means lie between the extrema; a merge of two centroids
+> is proved to give a mean between the two, but that `push`, `flush` and the merges keep the means between the extrema
+> is only tested. Also only tested: that `push`, `flush` and the other merges keep at most `max_size` centroids, that
+> the centroids keep the weight and the mean of the values, the accuracy and the monotonicity of the estimates, the
+> least and greatest value after `merge_unsorted`, and `Centroid::add`; the results have the crate's bits in all 26,136
+> cases of the tests. Missing: serde, `Default`, `Clone`, `Debug`, `PartialEq`, `Extend` and `FromIterator`. It runs on
+> x86-64 Linux only. The rest is [missing](#what-is-missing).
 
 What is the 99th percentile of a million latencies, or of a billion spread over many machines? An exact answer keeps
 every value. A t-digest keeps a few hundred centroids, each a mean and a weight, small at the tails and large in the
@@ -84,6 +88,11 @@ let all = TDigest::merge_digests(digests);             // one digest of many
 | Every digest has `0 < max_size`, a buffer below 5 · `max_size`, centroids that each weigh more than +0, and the extrema `None` and the count 0 exactly when it holds no value | **Proved** |
 | `merge_digests` keeps at most `max_size` centroids (for `max_size` below 2^53) | **Proved** |
 | `estimate_quantile`, `quantiles`, `estimate_rank` and `mean` give `None` exactly when the digest is empty; `estimate_quantile(q)` is the least value for q ≤ 0 and the greatest for q ≥ 1; `trimmed_mean` gives `None` for an empty digest, a NaN bound or an empty interval | **Proved** |
+| `estimate_quantile(q)`, for every q, a NaN too, and every answer of `quantiles`, lies between the least and greatest value, when no value is pending and the means of the centroids lie between them | **Proved** |
+| `new` gives such a digest from such centroids, when there are at most `max_size` of them | **Proved** |
+| Merging a centroid into another (the crate's `Centroid::merge`, its fallback `interpolate` included) gives a mean between the two means, for finite means and a finite weight merged in; the greedy pass over centroids (`compress_centroids`, the last step of `merge_digests`) keeps every mean it makes between finite bounds that hold its inputs | **Proved**, in IEEE floats |
+| `push`, `flush` and the merges keep the means between the least and greatest value | **Tested**: not proved past the greedy pass over centroids, so the bound of the estimates is proved only for digests from `new`; a search of 6·10^8 merges and 3·10^5 digests found no mean outside |
+| `estimate_rank` gives a NaN or a rank from +0 to 1 | **Proved** |
 | Nothing panics or overflows, no index is out of bounds, and every call ends: the library is `#![total]`, with no `#[partial]` function | **Proved** |
 | `push`, `flush`, `merge_sorted` and `merge_unsorted` keep at most `max_size` centroids | **Tested**, in every case |
 | The centroids keep the weight and the mean of the values; the estimates are accurate and rise with q and with the value | **Tested**, as the bits of the crate's results |
@@ -162,6 +171,9 @@ rattle_binary(
 )
 ```
 
+Your proofs can cite the theorems in [`tdigest/lemmas`](tdigest/lemmas), such as
+`from Rattle.tdigest.specs.Lemmas.Bounds use le-refl, le-trans`, as the example does.
+
 ## Formal verification
 
 `bazel build` checks the proof of every contract, and makes no executable if one fails. The contracts are in
@@ -218,6 +230,15 @@ pub fn estimate_quantile(&self, q: f64) -> Option<f64>
     ensures none { specs.is_none result ≡ eqb (length self.now.centroids + length self.now.buffer) 0 }
     ensures low { le q specs.positive_zero ≡ true → result ≡ self.now.min }
     ensures high { (le q specs.positive_zero ≡ false) → le specs.one q ≡ true → result ≡ self.now.max }
+    ensures bounded {
+        (lo hi : Float) → self.now.buffer ≡ [] → self.now.min ≡ Some lo → self.now.max ≡ Some hi
+            → specs.All self.now.centroids (λ c. specs.Between lo hi c.mean)
+            → (v : Float) → result ≡ Some v → specs.Between lo hi v
+    }
+
+pub fn estimate_rank(&self, value: f64) -> Option<f64>
+    ensures none { specs.is_none result ≡ eqb (length self.now.centroids + length self.now.buffer) 0 }
+    ensures rank { (r : Float) → result ≡ Some r → specs.IsRank r }
 
 pub fn merge_digests(mut digests: Vec<TDigest>) -> TDigest
     ensures count { result.count ≡ specs.merged_count specs.positive_zero (map (λ d. d.count) digests) }
@@ -250,16 +271,17 @@ flowchart LR
 |:--|:--|
 | Every `TDigest` | `0 < max_size`; fewer than `buffer_limit max_size` pending values; every centroid's weight above +0; `min` and `max` are `None` exactly when there is no centroid and no pending value; the count is a zero then, and else positive and finite |
 | `new_with_size(m)` | No centroid and no value, `max_size` m, count and sum +0, `min` and `max` `None` |
-| `new(…)` | Requires `0 < max_size`, the extrema `None` exactly when there are no centroids, a count to match, and centroids that weigh more than +0; keeps `min` and `max` |
+| `new(…)` | Requires `0 < max_size`, the extrema `None` exactly when there are no centroids, a count to match, and centroids that weigh more than +0; keeps `min` and `max`; with at most `max_size` centroids whose means lie between lo and hi, no pending value and centroids whose means still do |
 | `push(v)` | Count + 1 and sum + v, each rounded once; `min` and `max` by `f64::min` and `f64::max`; the count exact below 2^53; the buffer `old ++ [v]` and the centroids unchanged, or the buffer empty when it filled; `max_size` kept |
 | `extend_values(xs)` | Count, sum, `min` and `max` as `push` of each value in turn gives them; `max_size` kept |
 | `flush()` | The buffer empty; count, sum, `min`, `max` and `max_size` kept; nothing changes if nothing was pending; no centroid exactly when the digest was empty |
 | `merge_sorted(xs)` | With no values, the count and the extrema of `self`. Else the count + `len(xs)`, rounded once; `min` from the first value, `max` from the last; `max_size` kept |
 | `merge_unsorted(xs)` | With no values, the count and the extrema of `self`. Else the count + `len(xs)`, rounded once, and some `min` and `max`; `max_size` kept |
 | `merge_digests(ds)` | The count, the sum in order of those above 0; `min` and `max` the least and greatest of the inputs'; at most `max_size` centroids, for `max_size` below 2^53 |
-| `estimate_quantile(q)` | `None` exactly when empty; for q ≤ 0 the least value, for q ≥ 1 the greatest |
-| `quantiles(qs)` | One answer for each q; each `None` exactly when empty |
-| `estimate_rank(v)`, `mean()` | `None` exactly when empty |
+| `estimate_quantile(q)` | `None` exactly when empty; for q ≤ 0 the least value, for q ≥ 1 the greatest; with no pending value, `min` `Some lo`, `max` `Some hi` and every mean between lo and hi, an answer between lo and hi for every q |
+| `quantiles(qs)` | One answer for each q; each `None` exactly when empty; under the hypotheses of `estimate_quantile`, each answer between lo and hi, through both paths |
+| `estimate_rank(v)` | `None` exactly when empty; else a NaN or a rank r with +0 ≤ r ≤ 1 |
+| `mean()` | `None` exactly when empty |
 | `trimmed_mean(lo, hi)` | `None` when empty, when `lo` or `hi` is a NaN, when `hi ≤ lo`, and when the clamped bounds times the count give an empty interval. Its last `None`, when no centroid overlaps the interval, is not stated |
 | The readers | `sum`, `count`, `min`, `max`, `max_size`, `centroids`, `Centroid::new`, `mean` and `weight` give the fields; `is_empty` is `count == 0.0`, and true exactly when the digest holds no value |
 | Everything | Nothing panics or overflows, no index is out of bounds, and every loop ends, the fast paths and the queries included |
@@ -279,12 +301,26 @@ flowchart LR
 - **The whole program.** Rattle gives its guarantee to an executable, and the contracts of a library hold in one that
   it has verified. [`tests/vector_test`](tests/vector_test) is such a program.
 
-The estimates are not proved: nothing says how close a quantile comes to the true one, or that the centroids keep the
-weight and the mean of the values. That a digest keeps at most `max_size` centroids is proved for `merge_digests`,
-whose greedy pass is the plain one, as the crate's Lean model proves it. `flush`, which `push` and the other merges
-call, may take the fast path, whose second lane takes its counter and limit from a search; that the two lanes give the
-centroids of the plain pass was not proved, and so their bound is only tested. [SOUNDNESS.md](SOUNDNESS.md) has the
-whole list.
+`Between lo hi x` is `lo <= x` and `x <= hi` as floats compare, so no NaN lies between two floats, and `IsRank r` is
+that r is a NaN or between +0 and 1. `quantiles` says the same of each of its answers, `Answered lo hi o` being that `o`
+is `None` or `Some v` with `Between lo hi v`. The bound of an estimate needs no rounding argument: each step of the
+crate's interpolation either takes one of two values that lie between lo and hi, or clamps between them. What it needs
+is the means of the centroids between the least and the greatest value. `new` keeps that. The compression takes weighted
+means in floats, and the proof that it keeps them reaches as far as its greedy step: `Centroid::merge` gives a mean
+between the two it merges, for finite means and a finite weight merged in, and `Greedy::push` and the greedy pass over
+centroids, `compress_centroids`, keep every mean they make between any two finite bounds that hold their inputs. That
+needed a rounding argument, for the fallback `a + (b - a) * f`: with f = 1 it can pass b by one unit (it gives
+0.9999999999999982 for a = 0.2728339110729842, b = 0.9999999999999981), but the merge takes the fallback only with f
+below 1, and then the result stays between a and b ([`proofs/Fallback.antt`](tdigest/proofs/Fallback.antt)). The lanes
+of the fast path, the pass that merges values in (`compress_sorted`), and `push`, `flush` and the merges are not yet
+proved to keep the means, so the theorem applies as it stands to digests from `new`, and with no pending value.
+
+The accuracy of the estimates is not proved: nothing says how close a quantile comes to the true one, or that the
+centroids keep the weight and the mean of the values. That a digest keeps at most `max_size` centroids is proved for
+`merge_digests`, whose greedy pass is the plain one, as the crate's Lean model proves it. `flush`, which `push` and the
+other merges call, may take the fast path, whose second lane takes its counter and limit from a search; that the two
+lanes give the centroids of the plain pass was not proved, and so their bound is only tested.
+[SOUNDNESS.md](SOUNDNESS.md) has the whole list.
 
 ## What it took
 
@@ -292,7 +328,7 @@ Lines, without comments and blank ones:
 
 | Part | Code | Contracts and specification | Proofs |
 |:--|--:|--:|--:|
-| `tdigest` | 1,158 | 323 | 862 |
+| `tdigest` | 1,167 | 411 | 1,719 |
 
 Most of the code is the crate's compression and its queries; the floats are carried in Rattle's `MaybeNan` where a NaN
 can come out, as the crate computes freely. Most of the proofs are about floats. The count needed lemmas that adding a
@@ -305,6 +341,15 @@ of `merge_digests` needed every centroid's weight above +0, kept through both la
 a lemma that a permutation keeps what holds of each item, so that a running weight is never a NaN and a bucket ends
 only while its limit is finite; then the bucket counter, a float that the greedy pass adds 1.0 to, is the float of the
 number of buckets so far plus 2, exactly, and the limit becomes +∞ once that reaches `max_size`.
+The bound of the estimates needed that `<=` of floats chains, proved from Rattle's comparison of finite floats over a
+common denominator, and that no NaN is below anything; each boundary of a centroid's interval is then one of two
+means, the least or the greatest value, or clamped between two of them, and the estimate is clamped between the two
+boundaries. Every rank is the crate's `clamp(0.0, 1.0)` of a quotient, or 0 or 1.
+The merge of two centroids needed a rounding argument, in rationals with `fl` the rounding to nearest: with
+0 ≤ f < 1 a float, `fl(fl(b - a) * f)` is at most b - a, because rounding `d * f` back up to `d = fl(b - a)` would
+need f closer to 1 than the float below 1 is, so the fallback `a + (b - a) * f` stays between a and b. Floats near a
+power of two, the subnormals and the opposite order b < a each take their own case. The merge's fraction is below 1
+whenever it takes the fallback, since a fraction of 1 gives a combined mean equal to the mean, which the test accepts.
 
 ## Design
 
@@ -362,8 +407,8 @@ out.
 - `new_with_size` and `new` require `0 < max_size` of their caller, where the crate panics. `new` also requires
   that the extrema and the count match the centroids, and that every centroid weighs more than +0.
 - `extend_values` takes a slice, not any `IntoIterator<Item = f64>`.
-- `merge_sorted` and `merge_unsorted` take any values, infinities and NaN too, but the estimates mean something only for finite
-  ones, and `merge_sorted` needs them in order. The tests pass infinities and NaN to `merge_unsorted`.
+- `merge_sorted` and `merge_unsorted` take any values, infinities and NaN too, but the estimates mean something only
+  for finite ones, and `merge_sorted` needs them in order. The tests pass infinities and NaN to `merge_unsorted`.
 - `merge_digests` gives a digest of `max_size` 100 when it gets none, as the crate's `unwrap_or(100)` does, by a test
   instead of an `Option`.
 - `split_point` tests again, in whole numbers, that the running weights stay below 2^53, which the crate's float test
@@ -403,7 +448,8 @@ help with the language and its proofs, so install them too.
 | [`tdigest/src`](tdigest/src) | The code, with its contracts |
 | [`tdigest/specs`](tdigest/specs) | The definitions of sums, extrema and counts in floats |
 | [`tdigest/proofs`](tdigest/proofs) | The proofs |
-| [`example`](example) | Percentiles of a stream of latencies, and a proof that a digest with a value has a median, to start from |
+| [`tdigest/lemmas`](tdigest/lemmas) | Theorems for your own proofs, as `Rattle.tdigest.specs.Lemmas.Bounds`: the order of floats as `<=` gives it |
+| [`example`](example) | Percentiles of a stream of latencies, and proofs that a digest with a value has a median and that a digest of one centroid answers with its value, to start from |
 | [`skills`](skills) | The [skill for AI models](#use-it-with-an-ai-model) |
 | [`tests/oracle`](tests/oracle) | A Rust program that writes what the Rust crate gives |
 | [`tests/vector_test`](tests/vector_test) | The test cases, and the proved program that compares |
@@ -434,7 +480,7 @@ digest holds more than `max_size` centroids, and none does.
 The [quickstart](#quickstart) has the commands.
 
 <details>
-<summary><b>47 planted bugs: the build refused 46</b></summary>
+<summary><b>65 planted bugs: the build refused 64</b></summary>
 
 Each bug below was planted in a clean copy of the repository, one at a time, and `bazel build //tdigest:tdigest`
 refused all but one. The goal named is the one left open; where a hand-written answer cited the step that the bug
@@ -476,9 +522,27 @@ changes, that answer was taken out, so that the goal shows instead of a missing 
 | `Greedy::new` | counter starts at 1 | open `returns` |
 | `compress_centroids` | the last bucket twice | open `size` |
 | `compress_centroids` | never moves on to the next centroid | open `loop-i-smaller`, the measure |
+| `clamp_to` | lets a value above the upper end through | open `returns` |
+| `floats::interpolate_quantile` | doesn't clamp the estimate | open `returns` |
+| `inner_boundary` | doesn't clamp the boundary between two means | open `returns` |
+| `least` | gives the greatest value | open `returns` |
+| `boundaries_of` | the lower end of the first centroid 0.0 | open `returns` |
+| `quantile_flushed` | `max` + 1.0 for q ≥ 1 | open `high`, `bounded` |
+| `rank_below_first` | doesn't clamp the rank | open `returns` |
+| `rank_flushed` | 2.0 when `min == max` | open `rank` |
+| `sort_centroids` | sets the first mean to 0.0 | open `means` |
+| `quantiles`, bulk path | the first boundary 0.0; `max` + 1.0 for q ≥ 1 | open loop invariants |
+| `merged_mean` | its fallback with a fraction of 1.0 | open `between` |
+| `interpolate` | `left + (right - left)`, without the fraction | open `between` |
+| `floats::merge` | doubles the mean when the means are equal | open `means` |
+| `Centroid::merge` | doubles the merged mean | open `means` |
+| `Greedy::push` | merges `next.mean + 1.0` | open `means` |
+| `compress_centroids` | pushes each centroid with its mean + 1.0 | open loop invariant |
+| `Lane::next_bucket` | starts the bucket at the value + 1.0 | open `means` |
 
-Not refused: `quantile_flushed` giving `max` from q ≥ 0.5 on. No contract says what a quantile strictly between 0 and
-1 is, so the build accepts it, and only the tests catch it.
+Not refused: `quantile_flushed` giving `max` from q ≥ 0.5 on. It was run again against the bound of the estimates,
+and that doesn't catch it either: the greatest value lies between the least and the greatest. No contract says which
+value between them a quantile strictly between 0 and 1 is, so only the tests catch it.
 
 </details>
 

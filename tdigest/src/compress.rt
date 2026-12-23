@@ -10,7 +10,8 @@ use crate::digest::{sort_centroids, Centroid};
 use crate::floats;
 
 ghost { from RattleIeee.Compare use le };
-ghost { from RattleIeee.Float use canonicalize };
+ghost { from RattleIeee.Float use Float, canonicalize };
+ghost { from RattleFloats.Value use IsFinite };
 
 /// `fold_values` tries two lanes from this many values on.
 const TWO_LANES_FROM: usize = 256;
@@ -39,7 +40,7 @@ impl Greedy {
         requires { specs.heavy first.weight }
         ensures {
             (result.k_limit ≡ specs.float 2) × (le (specs.float max_size) (specs.float 1) ≡ true → result.limit ≡ specs.infinity)
-                × (result.weight_so_far ≡ first.weight)
+                × (result.weight_so_far ≡ first.weight) × (result.curr ≡ first)
         }
     {
         Greedy {
@@ -58,6 +59,13 @@ impl Greedy {
         ensures weighed { specs.All compressed.new (λ c. specs.heavy c.weight) }
         ensures weighs {
             specs.heavy self.old.weight_so_far → specs.heavy next.weight → specs.heavy self.new.weight_so_far
+        }
+        ensures means {
+            (lo hi : Float) → IsFinite lo → IsFinite hi → IsFinite next.mean → IsFinite next.weight
+                → specs.Between lo hi next.mean → IsFinite self.old.curr.mean → specs.Between lo hi self.old.curr.mean
+                → specs.All compressed.old (λ c. IsFinite c.mean × specs.Between lo hi c.mean)
+                → IsFinite self.new.curr.mean × specs.Between lo hi self.new.curr.mean
+                    × specs.All compressed.new (λ c. IsFinite c.mean × specs.Between lo hi c.mean)
         }
         ensures buckets {
             ((compressed.new ≡ compressed.old) × (self.new.limit ≡ self.old.limit) × (self.new.k_limit ≡ self.old.k_limit))
@@ -135,6 +143,10 @@ pub(crate) fn compress_centroids(centroids: &[Centroid], max_size: usize, count:
     ensures { 0 < length result }
     ensures weighed { specs.All result (λ c. specs.heavy c.weight) }
     ensures size { max_size < 2 ^ 53 → length result ≤ max_size }
+    ensures means {
+        (lo hi : Float) → IsFinite lo → IsFinite hi → specs.All centroids.now (λ c. IsFinite c.mean × specs.Between lo hi c.mean)
+            → specs.All centroids.now (λ c. IsFinite c.weight) → specs.All result (λ c. IsFinite c.mean × specs.Between lo hi c.mean)
+    }
 {
     let compressed_capacity = max_size.min(centroids.len());
     let mut compressed: Vec<Centroid> = Vec::with_capacity(compressed_capacity);
@@ -168,7 +180,7 @@ pub(crate) struct Lane {
 impl Lane {
     fn new(greedy: &Greedy, weight: u64, pos: usize, end: usize) -> Lane
         requires { (pos ≤ end) × (weight + (end - pos) < 2 ^ 53) }
-        ensures { (result.pos ≡ pos) × (result.end ≡ end) }
+        ensures { (result.pos ≡ pos) × (result.end ≡ end) × (result.curr ≡ greedy.now.curr) }
     {
         Lane {
             pos,
@@ -200,6 +212,11 @@ impl Lane {
         ensures { (self.new.pos ≡ self.old.pos + 1) × (self.new.end ≡ self.old.end) }
         requires weighed { specs.All compressed.old (λ c. specs.heavy c.weight) }
         ensures weighed { specs.All compressed.new (λ c. specs.heavy c.weight) }
+        ensures means {
+            (lo hi : Float) → specs.All values.now (λ v. IsFinite v × specs.Between lo hi v) → IsFinite self.old.curr.mean
+                → specs.Between lo hi self.old.curr.mean → specs.All compressed.old (λ c. IsFinite c.mean × specs.Between lo hi c.mean)
+                → IsFinite self.new.curr.mean × specs.Between lo hi self.new.curr.mean × specs.All compressed.new (λ c. IsFinite c.mean × specs.Between lo hi c.mean)
+        }
     {
         compressed.push(self.curr);
         self.limit = floats::weight_limit(self.k_limit, max_size, count);

@@ -11,7 +11,8 @@ from Rattle.tdigest.contracts use compress-Greedy-Value, digest-Centroid-Value
 from RattleIeee.Compare use le
 from RattleGenerated.Prelude use ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌, true
 from Rattle.tdigest.crate.proofs.Floats {𝓁} use count-exact, float-mono, heavy-add, le-infinity
-from Rattle.tdigest.specs use All, Bounded, float, heavy, infinity, one, sum
+from Rattle.tdigest.specs use All, Between, Bounded, float, heavy, infinity, one, sum
+from RattleFloats.Value use IsFinite
 from RattleIeee.Float use Float, canonicalize
 from RattleGenerated.Prelude use length, ◌≢◌, ◌⊎◌, ⊤
 from Prim.Native.Nat use suc
@@ -113,7 +114,11 @@ compress-compress_centroids-loop-i-init known =
       subst (λ l. All l H) (sym e) tt,
       subst heavy (sym g.2) first,
       subst (λ l. Bounded known.args.max_size (length l) known.new-greedy.result.k_limit known.new-greedy.result.limit)
-        (sym e) (λ small. (omega (known.requires.sized), g.0, g.1)))
+        (sym e) (λ small. (omega (known.requires.sized), g.0, g.1)),
+      λ lo hi flo fhi all fw.
+        let P = λ (c : digest-Centroid-Value). IsFinite c.mean × Between lo hi c.mean in
+        let r = subst P (sym g.3) (all-at P _ _ _ all known.element-centroids.is) in
+        (r.0, r.1, subst (λ l. All l P) (sym e) tt))
 
 pub compress-compress_centroids-loop-i-preserved : needs.compress-compress_centroids-loop-i-preserved-goal
 compress-compress_centroids-loop-i-preserved known =
@@ -127,4 +132,10 @@ compress-compress_centroids-loop-i-preserved known =
       hw,
       bounded-step {A = digest-Centroid-Value} known.args.max_size known.loop-i.compressed known.borrow-push.new
         known.loop-i.greedy.k_limit known.borrow-push-2.new.k_limit known.loop-i.greedy.limit known.borrow-push-2.new.limit
-        known.borrow-push-2.new.weight_so_far hw inv.3 ens.buckets)
+        known.borrow-push-2.new.weight_so_far hw inv.3 ens.buckets,
+      λ lo hi flo fhi all fw.
+        let P = λ (c : digest-Centroid-Value). IsFinite c.mean × Between lo hi c.mean in
+        let o = inv.4 lo hi flo fhi all fw in
+        let nm = all-at P _ _ _ all known.element-centroids-2.is in
+        let nw = all-at (λ (c : digest-Centroid-Value). IsFinite c.weight) _ _ _ fw known.element-centroids-2.is in
+        ens.means lo hi flo fhi nm.0 nw nm.1 o.0 o.1 o.2)

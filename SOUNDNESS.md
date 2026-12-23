@@ -43,6 +43,23 @@ more than +0.
 - `estimate_quantile(q)`, `estimate_rank(v)` and `mean()` give `None` exactly when the digest holds no value.
   `quantiles(qs)` gives one answer for each q, and each is `None` exactly then.
 - `estimate_quantile(q)` gives `min` when q ≤ 0, and `max` when q ≥ 1.
+- `estimate_quantile(q)` gives a value v with `lo <= v` and `v <= hi`, for every q, a NaN too, when the digest has no
+  pending value, `min` is `Some lo`, `max` is `Some hi`, and every centroid's mean m has `lo <= m <= hi`. `new` gives
+  such a digest from such centroids when there are at most `max_size` of them. Each answer of `quantiles(qs)` lies
+  there too, on both of its paths. `push`, `flush` and the merges are not proved to keep the means between the
+  extrema; the proof reaches the greedy step of their compression and stops there.
+- `Centroid::merge` (in `floats::merge` and `floats::merged_mean`) gives a mean between the two it merges, when both
+  means and the weight merged in are finite and both weights are above +0 (`+∞` allowed for the centroid's own). This
+  covers the fallback `interpolate`: with a fraction below 1, `a + (b - a) * f`, rounded at each step, stays
+  between a and b (`tdigest/proofs/Fallback.antt`, from the nearest-rounding of `fl` and the grid of floats); with a
+  fraction of 1 it can pass b by one unit, and the merge never calls it so. `Greedy::push`, and `compress_centroids`
+  (the greedy pass of `merge_digests`), keep every mean they make between two finite bounds that hold the means they are
+  given, when the weights given are finite, and a lane of the fast path starts each bucket at a value between the bounds
+  that hold its values (`Lane::next_bucket`). Not proved: the two lanes of the fast path, `compress_sorted`, and the
+  digest operations above them; and the means stay finite only while the weights merged in are finite, which a sum of
+  weights past `f64::MAX` would break.
+- `estimate_rank(v)` gives a NaN or a rank r with `+0 <= r <= 1`. It is a NaN only where a NaN comes into the
+  computation, as for a NaN v; that is not stated.
 - `trimmed_mean(lo, hi)` gives `None` when the digest holds no value, when `lo` or `hi` is a NaN, when `hi ≤ lo`, and
   when `clamp hi · count ≤ clamp lo · count`.
 - `sum`, `count`, `min`, `max`, `max_size` and `centroids` give the fields; `is_empty` is `count == 0.0`, and is true
@@ -71,7 +88,7 @@ A program of yours that uses the library needs its own build, and gets its own p
 | Do the centroids keep the weight and the mean of the values? | Tested, as the bits of every centroid of the crate's |
 | How close are the quantiles, ranks and means to the true ones? | Nothing here. The tests show that they have the crate's bits |
 | Do the quantiles rise with q, and the ranks with the value? | Tested, as above. The crate's Lean model proves it over the rationals |
-| Do the quantiles lie between `min` and `max`? | Tested. The code clamps, but no contract says so |
+| Do the quantiles lie between `min` and `max`? | Proved for a digest with no pending value whose means lie between them, as from `new`. A merge of two centroids is proved to keep a mean between the two, and the greedy pass over centroids to keep the means between finite bounds; that `push`, `flush` and the merges keep the means between `min` and `max` is tested only |
 | The extrema after `merge_unsorted` | Proved to be there; their values are tested |
 | `trimmed_mean`'s last `None`, when no centroid overlaps the interval | Tested |
 | `Centroid::add` | Tested, in 20,736 cases of means, weights and sums, ordinary and odd. The digest itself doesn't call it |

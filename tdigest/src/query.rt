@@ -9,7 +9,7 @@ use crate::digest::{Centroid, TDigest};
 use crate::floats;
 
 ghost { from RattleIeee.Compare use le };
-ghost { from RattleIeee.Float use is_nan };
+ghost { from RattleIeee.Float use Float, is_nan };
 ghost { from native.List use replicate };
 ghost { from std.List use map };
 
@@ -23,6 +23,10 @@ impl TDigest {
         ensures none { specs.is_none result ≡ eqb (length self.now.centroids + length self.now.buffer) 0 }
         ensures low { le q specs.positive_zero ≡ true → result ≡ self.now.min }
         ensures high { (le q specs.positive_zero ≡ false) → le specs.one q ≡ true → result ≡ self.now.max }
+        ensures bounded {
+            (lo hi : Float) → self.now.buffer ≡ [] → self.now.min ≡ Some lo → self.now.max ≡ Some hi
+                → specs.All self.now.centroids (λ c. specs.Between lo hi c.mean) → (v : Float) → result ≡ Some v → specs.Between lo hi v
+        }
     {
         if !self.buffer.is_empty() {
             let copy = self.flushed_copy();
@@ -36,6 +40,10 @@ impl TDigest {
         ensures none { specs.is_none result ≡ eqb (length self.now.centroids) 0 }
         ensures low { le q specs.positive_zero ≡ true → result ≡ self.now.min }
         ensures high { (le q specs.positive_zero ≡ false) → le specs.one q ≡ true → result ≡ self.now.max }
+        ensures bounded {
+            (lo hi : Float) → self.now.min ≡ Some lo → self.now.max ≡ Some hi → specs.All self.now.centroids (λ c. specs.Between lo hi c.mean)
+                → (v : Float) → result ≡ Some v → specs.Between lo hi v
+        }
     {
         if self.centroids.is_empty() {
             return None;
@@ -67,7 +75,9 @@ impl TDigest {
     }
 
     /// The least value, which a digest with centroids has.
-    fn least(&self) -> f64 {
+    fn least(&self) -> f64
+        ensures { (m : Float) → self.now.min ≡ Some m → result ≡ m }
+    {
         match self.min {
             Some(value) => value,
             None => 0.0,
@@ -75,7 +85,9 @@ impl TDigest {
     }
 
     /// The greatest value, which a digest with centroids has.
-    fn greatest(&self) -> f64 {
+    fn greatest(&self) -> f64
+        ensures { (m : Float) → self.now.max ≡ Some m → result ≡ m }
+    {
         match self.max {
             Some(value) => value,
             None => 0.0,
@@ -117,6 +129,7 @@ impl TDigest {
     /// where `needs_slopes` holds.
     fn inner_boundary(&self, i: usize, left_slope: f64, right_slope: f64) -> f64
         requires { (1 ≤ i) × (i < length self.now.centroids) }
+        ensures { (lo hi : Float) → specs.All self.now.centroids (λ c. specs.Between lo hi c.mean) → specs.Between lo hi result }
     {
         let left = self.centroids[i - 1];
         let right = self.centroids[i];
@@ -137,6 +150,10 @@ impl TDigest {
     /// The boundary values at both ends of centroid `pos`'s interval of ranks.
     fn boundaries_of(&self, pos: usize) -> (f64, f64)
         requires { pos < length self.now.centroids }
+        ensures {
+            (lo hi : Float) → self.now.min ≡ Some lo → self.now.max ≡ Some hi → specs.All self.now.centroids (λ c. specs.Between lo hi c.mean)
+                → specs.Between lo hi result.0 × specs.Between lo hi result.1
+        }
     {
         let len = self.centroids.len();
         let left = self.secant(pos);
@@ -165,6 +182,9 @@ impl TDigest {
     /// values `lower` and `upper`.
     fn interpolate_quantile(&self, pos: usize, rank: f64, weight_before: f64, lower: f64, upper: f64) -> f64
         requires { pos < length self.now.centroids }
+        ensures {
+            (lo hi : Float) → specs.Between lo hi lower → specs.Between lo hi upper → specs.Between lo hi result
+        }
     {
         let centroid = self.centroids[pos];
         let last = pos + 1 == self.centroids.len();
@@ -177,6 +197,10 @@ impl TDigest {
         ensures none {
             map specs.is_none result
                 ≡ replicate (length qs.now) (eqb (length self.now.centroids + length self.now.buffer) 0)
+        }
+        ensures bounded {
+            (lo hi : Float) → self.now.buffer ≡ [] → self.now.min ≡ Some lo → self.now.max ≡ Some hi
+                → specs.All self.now.centroids (λ c. specs.Between lo hi c.mean) → specs.All result (specs.Answered lo hi)
         }
     {
         if !self.buffer.is_empty() {
@@ -192,6 +216,10 @@ impl TDigest {
         ensures none {
             map specs.is_none result
                 ≡ replicate (length qs.now) (eqb (length self.now.centroids + length self.now.buffer) 0)
+        }
+        ensures bounded {
+            (lo hi : Float) → self.now.min ≡ Some lo → self.now.max ≡ Some hi → specs.All self.now.centroids (λ c. specs.Between lo hi c.mean)
+                → specs.All result (specs.Answered lo hi)
         }
     {
         let mut out: Vec<Option<f64>> = Vec::with_capacity(qs.len());
@@ -266,6 +294,7 @@ impl TDigest {
     /// centroids.
     pub fn estimate_rank(&self, value: f64) -> Option<f64>
         ensures none { specs.is_none result ≡ eqb (length self.now.centroids + length self.now.buffer) 0 }
+        ensures rank { (r : Float) → result ≡ Some r → specs.IsRank r }
     {
         if !self.buffer.is_empty() {
             let copy = self.flushed_copy();
@@ -276,6 +305,7 @@ impl TDigest {
 
     fn rank_flushed(&self, value: f64) -> Option<f64>
         ensures none { specs.is_none result ≡ eqb (length self.now.centroids) 0 }
+        ensures rank { (r : Float) → result ≡ Some r → specs.IsRank r }
     {
         if self.centroids.is_empty() {
             return None;

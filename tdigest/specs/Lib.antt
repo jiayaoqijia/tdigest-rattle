@@ -6,7 +6,7 @@
 -- same one, and an operation doesn't look at them.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
-from RattleGenerated.Prelude use ⊤, ◌||◌, Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, max, min, true, ◌∷◌, ◌≡◌, ◌++◌, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from RattleGenerated.Prelude use ⊤, ◌||◌, Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, max, min, true, ◌∷◌, ◌≡◌, ◌++◌, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌^◌, ◌⊎◌
 from RattleIeee.Arithmetic use add, mul
 from RattleIeee.Compare use eq, le, lt
 from RattleIeee.Bits use of_bits
@@ -17,6 +17,8 @@ from Rattle.core.specs.Numbers.F64.Plain use greatest, least
 from RattleSep.Proofs.Ieee.Class use fits
 from native.List use get_elem?
 from RattleTriples.Tests use T
+
+pub mod Lemmas
 
 -- ---- Floats
 
@@ -138,3 +140,17 @@ Bounded max_size n k_limit limit =
     max_size < 2 ^ 53
       → (n + 1 ≤ max_size) × (k_limit ≡ float (n + 2))
         × (le (float max_size) (float (n + 1)) ≡ true → limit ≡ infinity)
+
+-- ---- Estimates
+
+-- `x` lies between `lo` and `hi`, both included, as `<=` of floats says. No NaN lies between any two floats.
+abbrev pub Between : Float → Float → Float → Type 0
+Between lo hi x = (le lo x ≡ true) × (le x hi ≡ true)
+
+-- An answer that, if there is one, lies between `lo` and `hi`.
+abbrev pub Answered : Float → Float → Option Float → Type 0
+Answered lo hi o = (v : Float) → o ≡ Some v → Between lo hi v
+
+-- A rank: a NaN, or from +0 to 1.
+abbrev pub IsRank : Float → Type 0
+IsRank r = (is_nan r ≡ true) ⊎ Between positive_zero one r

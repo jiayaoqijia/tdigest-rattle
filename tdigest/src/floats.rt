@@ -8,8 +8,9 @@
 
 #![dialect(Rust)]
 
-ghost { from RattleIeee.Float use canonicalize };
-ghost { from RattleIeee.Compare use le };
+ghost { from RattleIeee.Float use Float, canonicalize };
+ghost { from RattleIeee.Compare use le, lt };
+ghost { from RattleFloats.Value use IsFinite };
 
 /// `a + b`, rounded once.
 #[total]
@@ -29,7 +30,12 @@ pub(crate) fn of_count(n: usize) -> f64
 
 /// The crate's `interpolate`: `left + (right - left) * fraction` without overflowing the difference.
 #[total]
-pub(crate) fn interpolate(left: f64, right: f64, fraction: f64) -> f64 {
+pub(crate) fn interpolate(left: f64, right: f64, fraction: f64) -> f64
+    ensures between {
+        IsFinite left → IsFinite right → le specs.positive_zero fraction ≡ true → lt fraction specs.one ≡ true
+            → specs.Between left right result ⊎ specs.Between right left result
+    }
+{
     if left == right {
         left
     } else if left.is_sign_negative() == right.is_sign_negative() {
@@ -52,7 +58,9 @@ pub(crate) fn fraction_between(value: f64, left: f64, right: f64) -> f64 {
 
 /// `value` clamped to `[lower, upper]`, and `lower` if `value` is NaN.
 #[total]
-pub(crate) fn clamp_to(value: f64, lower: f64, upper: f64) -> f64 {
+pub(crate) fn clamp_to(value: f64, lower: f64, upper: f64) -> f64
+    ensures { (result ≡ lower) ⊎ ((result ≡ upper) ⊎ specs.Between lower upper result) }
+{
     if lower <= value {
         if value <= upper {
             value
@@ -82,7 +90,13 @@ pub(crate) fn clamp_unit(value: f64) -> f64
 /// The mean after absorbing `weight` samples of mean `mean` into a centroid of mean `old` and weight `old_weight`,
 /// whose new weight is `new_weight`: the crate's `Centroid::merge`, after its test for equal means.
 #[total]
-pub(crate) fn merged_mean(old: f64, mean: f64, weight: f64, new_weight: f64) -> f64 {
+pub(crate) fn merged_mean(old: f64, mean: f64, weight: f64, new_weight: f64) -> f64
+    ensures between {
+        IsFinite old → IsFinite mean → IsFinite weight → le specs.positive_zero weight ≡ true
+            → le weight new_weight ≡ true → lt specs.positive_zero new_weight ≡ true
+            → specs.Between old mean result ⊎ specs.Between mean old result
+    }
+{
     let added_fraction = weight / new_weight;
     let combined = old * (1.0 - added_fraction) + mean * added_fraction;
     if !combined.is_finite() || (combined < old && combined < mean) || (combined > old && combined > mean) {
@@ -239,6 +253,10 @@ pub(crate) fn div(a: f64, b: f64) -> f64 {
 #[total]
 pub(crate) fn merge(mean0: f64, weight0: f64, mean: f64, weight: f64) -> (f64, f64)
     ensures { specs.heavy weight0 → specs.heavy weight → specs.heavy result.1 }
+    ensures means {
+        (lo hi : Float) → IsFinite mean0 → IsFinite mean → IsFinite weight → specs.heavy weight0 → specs.heavy weight
+            → specs.Between lo hi mean0 → specs.Between lo hi mean → specs.Between lo hi result.0
+    }
 {
     let new_weight = weight0 + weight;
     if mean0 == mean {
@@ -293,7 +311,9 @@ pub(crate) fn interpolate_quantile(
     weight_before: f64,
     lower: f64,
     upper: f64,
-) -> f64 {
+) -> f64
+    ensures { (result ≡ lower) ⊎ ((result ≡ upper) ⊎ specs.Between lower upper result) }
+{
     if lower < upper {
         let position = clamp_to((rank - weight_before) / weight, 0.0, 1.0);
         let mean_at = clamp_to(fraction_between(mean, lower, upper), 0.0, 1.0);
@@ -306,7 +326,9 @@ pub(crate) fn interpolate_quantile(
 
 /// The rank of a value below the first centroid's mean, of `count`.
 #[total]
-pub(crate) fn rank_below_first(value: f64, min: f64, mean: f64, weight: f64, count: f64) -> f64 {
+pub(crate) fn rank_below_first(value: f64, min: f64, mean: f64, weight: f64, count: f64) -> f64
+    ensures { specs.IsRank result }
+{
     let width = mean - min;
     let rank = if width > 0.0 {
         fraction_between(value, min, mean) * weight / 2.0
@@ -326,7 +348,9 @@ pub(crate) fn rank_between(
     right_mean: f64,
     right_weight: f64,
     count: f64,
-) -> f64 {
+) -> f64
+    ensures { specs.IsRank result }
+{
     let left_rank = weight_before + left_weight / 2.0;
     let right_rank = weight_before + left_weight + right_weight / 2.0;
     let width = right_mean - left_mean;
@@ -340,7 +364,9 @@ pub(crate) fn rank_between(
 
 /// The rank of a value above the last centroid's mean.
 #[total]
-pub(crate) fn rank_above_last(value: f64, mean: f64, weight: f64, max: f64, count: f64) -> f64 {
+pub(crate) fn rank_above_last(value: f64, mean: f64, weight: f64, max: f64, count: f64) -> f64
+    ensures { specs.IsRank result }
+{
     let last_rank = count - weight / 2.0;
     let width = max - mean;
     let rank = if width > 0.0 {
